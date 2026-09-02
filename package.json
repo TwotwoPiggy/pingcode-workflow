@@ -1,0 +1,48 @@
+{
+  "name": "pingcode-devhub",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "PingCode 智能研发协同中枢：支持 OpenAPI 任务抓取、Markdown 转换、Qoder/Copilot 全自动/MCP/Prompt 驱动、本地四态流转与发版归档",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "pingcode-devhub": "./dist/index.js",
+    "pingcode-mcp": "./dist/mcp/pingcode-mcp.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "tsx src/index.ts",
+    "dev": "tsx watch src/index.ts",
+    "mcp": "tsx src/mcp/pingcode-mcp.ts",
+    "test": "vitest run"
+  },
+  "keywords": [
+    "pingcode",
+    "openapi",
+    "copilot",
+    "qoder",
+    "mcp",
+    "devhub",
+    "kanban",
+    "markdown"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.6.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "open": "^10.1.0",
+    "turndown": "^7.2.0"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.13.5",
+    "@types/turndown": "*",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}

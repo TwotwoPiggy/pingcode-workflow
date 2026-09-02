@@ -1,0 +1,34 @@
+{
+  "api": {
+    "baseUrl": "https://open.pingcode.com",
+    "clientId": "",
+    "clientSecret": "",
+    "timeoutMs": 15000
+  },
+  "filter": {
+    "projectIds": [],
+    "assignee": "",
+    "fetchStatuses": [
+      "未开始",
+      "待办",
+      "To Do",
+      "待处理",
+      "进行中",
+      "In Progress"
+    ],
+    "types": [
+      "story",
+      "task",
+      "bug"
+    ]
+  },
+  "workflow": {
+    "taskDir": "./.tasks",
+    "completedTargetStatus": "待部署",
+    "autoStatusTransition": false,
+    "openInVsCodeOnStart": true
+  },
+  "pollIntervalMinutes": 10,
+  "port": 3780,
+  "mockMode": true
+}

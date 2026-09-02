@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PingCode DevHub - 智能研发协同中枢</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div id="app">
+    <!-- 顶部导航栏 -->
+    <header class="hub-header">
+      <div class="logo-group">
+        <div class="logo-icon">⚡</div>
+        <div class="logo-text">
+          <h1>PingCode DevHub</h1>
+          <span class="sub-badge">AI 智能研发中枢</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <div class="polling-indicator" id="pollingBadge" title="定时同步状态">
+          <span class="dot"></span>
+          <span id="pollingText">后台轮询: 10m</span>
+        </div>
+        <button class="btn btn-primary" id="btnSync">
+          <span class="icon">🔄</span>
+          <span>即时同步</span>
+        </button>
+        <button class="btn btn-secondary" id="btnRelease">
+          <span class="icon">🚀</span>
+          <span>发版打包</span>
+        </button>
+        <button class="btn btn-ghost" id="btnSettings">
+          <span class="icon">⚙️</span>
+          <span>设置</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 统计指标 HUD -->
+    <section class="stat-hud">
+      <div class="stat-card" data-status="pending">
+        <div class="stat-meta">
+          <span class="stat-label">📥 待开发 (Pending)</span>
+          <span class="stat-count" id="countPending">0</span>
+        </div>
+        <div class="stat-bar pending"></div>
+      </div>
+      <div class="stat-card" data-status="in_progress">
+        <div class="stat-meta">
+          <span class="stat-label">⏳ 进行中 (In Progress)</span>
+          <span class="stat-count" id="countInProgress">0</span>
+        </div>
+        <div class="stat-bar in_progress"></div>
+      </div>
+      <div class="stat-card" data-status="completed">
+        <div class="stat-meta">
+          <span class="stat-label">✅ 待部署 (Completed)</span>
+          <span class="stat-count" id="countCompleted">0</span>
+        </div>
+        <div class="stat-bar completed"></div>
+      </div>
+      <div class="stat-card" data-status="archived">
+        <div class="stat-meta">
+          <span class="stat-label">📦 已发布 (Archived)</span>
+          <span class="stat-count" id="countArchived">0</span>
+        </div>
+        <div class="stat-bar archived"></div>
+      </div>
+    </section>
+
+    <!-- 看板主体容器 -->
+    <main class="kanban-container">
+      <!-- 待开发列 -->
+      <div class="kanban-column" id="colPending">
+        <div class="column-header">
+          <div class="col-title">
+            <span class="status-indicator pending"></span>
+            <h3>待开发 (Pending)</h3>
+            <span class="col-badge" id="badgePending">0</span>
+          </div>
+        </div>
+        <div class="column-cards" id="listPending">
+          <div class="empty-state">暂无待开发任务</div>
+        </div>
+      </div>
+
+      <!-- 进行中列 -->
+      <div class="kanban-column" id="colInProgress">
+        <div class="column-header">
+          <div class="col-title">
+            <span class="status-indicator in_progress"></span>
+            <h3>开发中 (In Progress)</h3>
+            <span class="col-badge" id="badgeInProgress">0</span>
+          </div>
+        </div>
+        <div class="column-cards" id="listInProgress">
+          <div class="empty-state">暂无进行中任务</div>
+        </div>
+      </div>
+
+      <!-- 待部署列 -->
+      <div class="kanban-column" id="colCompleted">
+        <div class="column-header">
+          <div class="col-title">
+            <span class="status-indicator completed"></span>
+            <h3>待部署 (Completed)</h3>
+            <span class="col-badge" id="badgeCompleted">0</span>
+          </div>
+        </div>
+        <div class="column-cards" id="listCompleted">
+          <div class="empty-state">暂无待部署任务</div>
+        </div>
+      </div>
+
+      <!-- 已归档列 -->
+      <div class="kanban-column" id="colArchived">
+        <div class="column-header">
+          <div class="col-title">
+            <span class="status-indicator archived"></span>
+            <h3>已归档 (Archived)</h3>
+            <span class="col-badge" id="badgeArchived">0</span>
+          </div>
+        </div>
+        <div class="column-cards" id="listArchived">
+          <div class="empty-state">暂无归档任务</div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 设置模态弹窗 -->
+    <div class="modal-overlay" id="modalSettings">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h2>⚙️ 系统与 PingCode OpenAPI 配置</h2>
+          <button class="btn-close" id="btnCloseSettings">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-group">
+            <label>API 基础地址 (Base URL)</label>
+            <input type="text" id="cfgBaseUrl" placeholder="https://open.pingcode.com">
+          </div>
+          <div class="form-row">
+            <div class="form-group flex-1">
+              <label>Client ID</label>
+              <input type="text" id="cfgClientId" placeholder="PingCode 应用 Client ID">
+            </div>
+            <div class="form-group flex-1">
+              <label>Client Secret</label>
+              <input type="password" id="cfgClientSecret" placeholder="••••••••••••••••">
+            </div>
+          </div>
+          <div class="form-group">
+            <label>抓取的目标状态 (以英文逗号分隔)</label>
+            <input type="text" id="cfgFetchStatuses" placeholder="未开始, 待办, To Do, 进行中">
+            <small class="form-hint">支持自定义状态名称，系统会自动拉取符合这些状态的任务</small>
+          </div>
+          <div class="form-row">
+            <div class="form-group flex-1">
+              <label>交付完成目标状态 (PingCode 回写)</label>
+              <input type="text" id="cfgCompletedStatus" placeholder="待部署">
+            </div>
+            <div class="form-group flex-1">
+              <label>定时轮询间隔 (分钟, 0为关闭)</label>
+              <input type="number" id="cfgPollInterval" min="0" value="10">
+            </div>
+          </div>
+          <div class="form-row checkbox-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="cfgAutoTransition">
+              <span>交付时自动回写 PingCode 状态</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="cfgMockMode">
+              <span>启用 Mock 演示模式 (离线测试)</span>
+            </label>
+          </div>
+          <div class="test-result" id="testResultBox" style="display:none;"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" id="btnTestConn">测试连接</button>
+          <button class="btn btn-primary" id="btnSaveSettings">保存配置</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 发版日志预览弹窗 -->
+    <div class="modal-overlay" id="modalRelease">
+      <div class="modal-content modal-lg">
+        <div class="modal-header">
+          <h2>🚀 生成 Release Notes 发版日志</h2>
+          <button class="btn-close" id="btnCloseRelease">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-row">
+            <div class="form-group flex-1">
+              <label>版本号 (Release Version)</label>
+              <input type="text" id="relVersion" value="v1.0.0" placeholder="v1.0.0">
+            </div>
+            <div class="form-group auto-align">
+              <button class="btn btn-secondary" id="btnRefreshReleaseDraft">重新生成预览</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Markdown 预览内容</label>
+            <textarea id="relMarkdownContent" rows="12" readonly class="code-textarea"></textarea>
+          </div>
+          <p class="release-tip">💡 点击“确认发布并归档”后，系统将在 <code>releases/</code> 目录下生成发布文件，并将当前全部“待部署”任务自动移入“已归档”目录。</p>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" id="btnCopyReleaseMd">📋 复制 Markdown</button>
+          <button class="btn btn-primary" id="btnConfirmRelease">📦 确认发布并归档</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast 通知容器 -->
+    <div class="toast-container" id="toastContainer"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,249 @@
+import { Router, Request, Response } from 'express';
+import { exec } from 'child_process';
+import path from 'path';
+import fs from 'fs';
+import { ConfigManager } from '../core/config.js';
+import { PingCodeClient } from '../core/pingcode-api.js';
+import { TaskStore } from '../core/task-store.js';
+import { MarkdownEngine } from '../core/markdown-engine.js';
+import { TaskScheduler } from '../core/scheduler.js';
+import { ReleaseNotesGenerator } from '../core/release-notes.js';
+import { TaskWorkflowStatus } from '../core/types.js';
+
+export function createApiRouter(
+  configManager: ConfigManager,
+  client: PingCodeClient,
+  taskStore: TaskStore,
+  markdownEngine: MarkdownEngine,
+  scheduler: TaskScheduler,
+  releaseGen: ReleaseNotesGenerator
+): Router {
+  const router = Router();
+
+  // 1. 获取所有任务
+  router.get('/tasks', (req: Request, res: Response) => {
+    try {
+      const tasks = taskStore.getAllTasks();
+      const grouped = {
+        pending: tasks.filter(t => t.status === 'pending'),
+        in_progress: tasks.filter(t => t.status === 'in_progress'),
+        completed: tasks.filter(t => t.status === 'completed'),
+        archived: tasks.filter(t => t.status === 'archived'),
+      };
+      res.json({ success: true, tasks, grouped });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  // 2. 触发即时同步拉取
+  router.post('/tasks/sync', async (req: Request, res: Response) => {
+    try {
+      const result = await scheduler.syncNow();
+      res.json({ success: true, result });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  // 3. 状态流转
+  router.post('/tasks/:id/transition', async (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const { targetStatus, syncToPingCode } = req.body as {
+        targetStatus: TaskWorkflowStatus;
+        syncToPingCode?: boolean;
+      };
+
+      if (!targetStatus) {
+        return res.status(400).json({ success: false, error: '缺少 targetStatus 参数' });
+      }
+
+      const updated = taskStore.transitionTask(id, targetStatus);
+      let pingcodeSynced = false;
+
+      // 如果需要回写状态到 PingCode
+      const config = configManager.getConfig();
+      if ((syncToPingCode || config.workflow.autoStatusTransition) && targetStatus === 'completed') {
+        const targetPingCodeState = config.workflow.completedTargetStatus || '待部署';
+        pingcodeSynced = await client.updateWorkItemState(updated.id, targetPingCodeState);
+      }
+
+      // 如果流转到 in_progress 且开启了自动唤起 VSCode
+      if (targetStatus === 'in_progress' && config.workflow.openInVsCodeOnStart) {
+        exec(`code "${updated.filePath}"`, err => {
+          if (err) console.warn('[VSCode Open Warn]:', err.message);
+        });
+      }
+
+      res.json({ success: true, task: updated, pingcodeSynced });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  // 4. 在 VSCode 中打开
+  router.post('/tasks/:id/open-vscode', (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const found = taskStore.findTask(id);
+      if (!found) {
+        return res.status(404).json({ success: false, error: `任务 ${id} 不存在` });
+      }
+
+      const winPath = path.resolve(found.fullPath);
+      exec(`code "${winPath}"`, err => {
+        if (err) {
+          console.warn('[VSCode Open]', err.message);
+        }
+      });
+
+      const vscodeUri = `vscode://file/${encodeURI(winPath.replace(/\\/g, '/'))}`;
+      res.json({ success: true, filePath: winPath, vscodeUri });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  // 5. 在 Windows 资源管理器中打开定位
+  router.post('/tasks/:id/open-dir', (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const found = taskStore.findTask(id);
+      if (!found) {
+        return res.status(404).json({ success: false, error: `任务 ${id} 不存在` });
+      }
+
+      const winPath = path.resolve(found.fullPath);
+      exec(`explorer.exe /select,"${winPath}"`, err => {
+        if (err) console.warn('[Explorer Open]', err.message);
+      });
+
+      res.json({ success: true, filePath: winPath });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  // 6. 获取 Copilot / Qoder 一键复制 Prompt
+  router.get('/tasks/:id/prompt', (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const found = taskStore.findTask(id);
+      if (!found) {
+        return res.status(404).json({ success: false, error: `任务 ${id} 不存在` });
+      }
+
+      const content = fs.readFileSync(found.fullPath, 'utf-8');
+      const item: any = {
+        identifier: found.task.identifier,
+        title: found.task.title,
+        type: found.task.type,
+        priority: { name: found.task.priority },
+        description: content,
+      };
+
+      const prompt = markdownEngine.generateCopyablePrompt(item);
+      res.json({ success: true, prompt });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  // 7. 配置管理
+  router.get('/config', (req: Request, res: Response) => {
+    const conf = configManager.getConfig();
+    // 隐藏 secret 关键位
+    const masked = {
+      ...conf,
+      api: {
+        ...conf.api,
+        clientSecret: conf.api.clientSecret ? `${conf.api.clientSecret.substring(0, 4)}****` : '',
+      },
+    };
+    res.json({ success: true, config: masked });
+  });
+
+  router.post('/config', (req: Request, res: Response) => {
+    try {
+      const newConfig = req.body;
+      const current = configManager.getConfig();
+      // 如果前端没有修改 secret (保持了掩码)，则保留原来的 secret
+      if (newConfig.api?.clientSecret && newConfig.api.clientSecret.includes('****')) {
+        newConfig.api.clientSecret = current.api.clientSecret;
+      }
+
+      const saved = configManager.saveConfig(newConfig);
+      client.updateConfig(saved);
+      if (newConfig.workflow?.taskDir) {
+        taskStore.updateBaseDir(newConfig.workflow.taskDir);
+      }
+      if (saved.pollIntervalMinutes !== undefined) {
+        scheduler.startPolling(saved.pollIntervalMinutes);
+      }
+
+      res.json({ success: true, config: saved });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  // 8. 连通性测试
+  router.post('/config/test', async (req: Request, res: Response) => {
+    try {
+      const result = await client.testConnection();
+      res.json(result);
+    } catch (err) {
+      res.json({ success: false, message: (err as Error).message });
+    }
+  });
+
+  // 9. 轮询状态
+  router.get('/sync/status', (req: Request, res: Response) => {
+    res.json({ success: true, status: scheduler.getStatus() });
+  });
+
+  router.post('/sync/polling', (req: Request, res: Response) => {
+    const { enabled, intervalMinutes } = req.body;
+    if (enabled) {
+      scheduler.startPolling(intervalMinutes);
+    } else {
+      scheduler.stopPolling();
+    }
+    res.json({ success: true, status: scheduler.getStatus() });
+  });
+
+  // 10. Release Notes
+  router.get('/release/draft', (req: Request, res: Response) => {
+    try {
+      const version = (req.query.version as string) || 'v1.0.0';
+      const draft = releaseGen.generateDraft(version);
+      res.json({ success: true, draft });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  router.post('/release/publish', (req: Request, res: Response) => {
+    try {
+      const { version = 'v1.0.0', saveToFile = true } = req.body;
+      const draft = releaseGen.generateDraft(version);
+
+      if (saveToFile) {
+        const releaseDir = path.resolve(process.cwd(), './releases');
+        if (!fs.existsSync(releaseDir)) {
+          fs.mkdirSync(releaseDir, { recursive: true });
+        }
+        const filePath = path.join(releaseDir, `RELEASE-${version}.md`);
+        fs.writeFileSync(filePath, draft.markdownContent, 'utf-8');
+      }
+
+      const archiveResult = releaseGen.archiveCompletedTasks();
+      res.json({ success: true, draft, archiveResult });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  return router;
+}
