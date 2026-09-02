@@ -48,8 +48,8 @@ describe('ReleaseNotesGenerator 发版汇总测试', () => {
     },
   ];
 
-  it('应该正确聚合已完成的任务并分类生成 Release Notes', () => {
-    store.saveIncomingWorkItems(mockItems);
+  it('应该正确聚合已完成的任务并分类生成 Release Notes', async () => {
+    await store.saveIncomingWorkItems(mockItems);
     store.transitionTask('FEAT-1', 'completed');
     store.transitionTask('BUG-1', 'completed');
 
@@ -64,10 +64,11 @@ describe('ReleaseNotesGenerator 发版汇总测试', () => {
     expect(draft.markdownContent).toContain('修复金额偶发负数漏洞');
   });
 
-  it('应该成功一键归档所有 completed 任务至 archived 目录', () => {
-    store.saveIncomingWorkItems(mockItems);
+  it('应该成功一键归档所有 completed 任务至 archived 目录', async () => {
+    await store.saveIncomingWorkItems(mockItems);
     store.transitionTask('FEAT-1', 'completed');
     store.transitionTask('BUG-1', 'completed');
+
 
     const res = releaseGen.archiveCompletedTasks();
     expect(res.archivedCount).toBe(2);

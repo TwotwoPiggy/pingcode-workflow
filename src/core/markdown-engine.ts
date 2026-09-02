@@ -16,19 +16,56 @@ export class MarkdownEngine {
     this.turndown.addRule('preCode', {
       filter: ['pre'],
       replacement: (content, node) => {
-        const lang = (node as HTMLElement).getAttribute('data-lang') || '';
+        const lang = (typeof (node as any)?.getAttribute === 'function' ? (node as any).getAttribute('data-lang') : '') || '';
         return `\n\`\`\`${lang}\n${content.trim()}\n\`\`\`\n`;
       },
     });
   }
 
   /**
+   * 从 HTML 中提取所有图片链接
+   */
+  public extractImageUrls(html?: string): string[] {
+    if (!html) return [];
+    const urls: string[] = [];
+    const regex = /<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(html)) !== null) {
+      if (match[1] && match[1].trim()) {
+        urls.push(match[1].trim());
+      }
+    }
+    return urls;
+  }
+
+  /**
+   * 替换 HTML 富文本中的图片 URL 为本地相对路径
+   */
+  public replaceHtmlImageUrls(html: string, urlMap: Map<string, string>): string {
+    if (!html || urlMap.size === 0) return html;
+    let modified = html;
+    for (const [origUrl, localPath] of urlMap.entries()) {
+      const escapedOrig = origUrl.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+      const regex = new RegExp(`(<img\\b[^>]*\\bsrc=["'])${escapedOrig}(["'][^>]*>)`, 'gi');
+      modified = modified.replace(regex, `$1${localPath}$2`);
+    }
+    return modified;
+  }
+
+  /**
    * 将 HTML 富文本转换为 Markdown
    */
-  public htmlToMarkdown(html?: string): string {
+  public htmlToMarkdown(html?: string, urlMap?: Map<string, string>): string {
     if (!html) return '*（无详细描述）*';
     try {
-      const cleanHtml = html.replace(/<style([\s\S]*?)<\/style>/gi, '').replace(/<script([\s\S]*?)<\/script>/gi, '');
+      let processed = html;
+      if (urlMap && urlMap.size > 0) {
+        processed = this.replaceHtmlImageUrls(processed, urlMap);
+      }
+      // 安全清理 style 和 script 标签
+      const cleanHtml = processed
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
       return this.turndown.turndown(cleanHtml).trim();
     } catch {
       return html;
@@ -38,9 +75,16 @@ export class MarkdownEngine {
   /**
    * 将 PingCode WorkItem 转换为结构化的本地 Markdown 文件内容
    */
-  public generateTaskMarkdown(item: PingCodeWorkItem, workflowStatus: TaskWorkflowStatus = 'pending'): string {
-    const descMarkdown = this.htmlToMarkdown(item.description);
-    const dateStr = item.updated_at ? new Date(item.updated_at).toISOString() : new Date().toISOString();
+  public generateTaskMarkdown(
+    item: PingCodeWorkItem,
+    workflowStatus: TaskWorkflowStatus = 'pending',
+    urlMap?: Map<string, string>
+  ): string {
+    const descMarkdown = this.htmlToMarkdown(item.description, urlMap);
+    const dateStr = item.updated_at
+      ? (typeof item.updated_at === 'number' ? new Date(item.updated_at).toISOString() : new Date(item.updated_at).toISOString())
+      : new Date().toISOString();
+
     const typeZhMap: Record<string, string> = {
       bug: '缺陷修复 (Bugfix)',
       story: '需求故事 (Story)',
@@ -48,22 +92,28 @@ export class MarkdownEngine {
       epic: '史诗特性 (Epic)',
       feature: '功能特性 (Feature)',
     };
-    const typeLabel = typeZhMap[item.type?.toLowerCase()] || item.type || '任务';
+    const itemType = (item.type || 'task').toLowerCase();
+    const typeLabel = typeZhMap[itemType] || item.type || '任务';
+
+    const sanitizeFm = (str: string = '') =>
+
+      String(str).replace(/[\r\n]+/g, ' ').replace(/"/g, '\\"').replace(/---/g, '- - -');
 
     const frontmatter = `---
-id: "${item.id}"
-identifier: "${item.identifier}"
-title: "${item.title.replace(/"/g, '\\"')}"
-type: "${item.type || 'task'}"
+id: "${sanitizeFm(item.id)}"
+identifier: "${sanitizeFm(item.identifier)}"
+title: "${sanitizeFm(item.title || item.identifier)}"
+type: "${sanitizeFm(item.type || 'task')}"
 workflow_status: "${workflowStatus}"
-pingcode_state: "${item.state?.name || '未知'}"
-priority: "${item.priority?.name || '普通'}"
-assignee: "${item.assignee?.display_name || item.assignee?.name || '未分配'}"
-project_name: "${item.project?.name || '默认项目'}"
-project_id: "${item.project?.id || ''}"
-pingcode_url: "${item.html_url || ''}"
+pingcode_state: "${sanitizeFm(item.state?.name || '未知')}"
+priority: "${sanitizeFm(item.priority?.name || '普通')}"
+assignee: "${sanitizeFm(item.assignee?.display_name || item.assignee?.name || '未分配')}"
+project_name: "${sanitizeFm(item.project?.name || '默认项目')}"
+project_id: "${sanitizeFm(item.project?.id || '')}"
+pingcode_url: "${sanitizeFm(item.html_url || '')}"
 updated_at: "${dateStr}"
 ---`;
+
 
     const body = `# [${item.identifier}] ${item.title}
 

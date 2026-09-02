@@ -25,11 +25,18 @@ export const DEFAULT_CONFIG: DevHubConfig = {
     completedTargetStatus: '待部署',
     autoStatusTransition: false,
     openInVsCodeOnStart: true,
+    enableFileWatcher: true,
+    downloadAssets: true,
   },
+
   pollIntervalMinutes: 5,
   port: 3780,
   mockMode: false,
 };
+
+function deepClone<T>(obj: T): T {
+  return JSON.parse(JSON.stringify(obj));
+}
 
 export class ConfigManager {
   private configPath: string;
@@ -58,12 +65,15 @@ export class ConfigManager {
     // 解析 --port 参数覆盖
     const portIdx = args.indexOf('--port');
     if (portIdx !== -1 && args[portIdx + 1]) {
-      this.currentConfig.port = parseInt(args[portIdx + 1], 10) || this.currentConfig.port;
+      const parsedPort = parseInt(args[portIdx + 1], 10);
+      if (parsedPort > 0 && parsedPort <= 65535) {
+        this.currentConfig.port = parsedPort;
+      }
     }
   }
 
   public getConfig(): DevHubConfig {
-    return { ...this.currentConfig };
+    return deepClone(this.currentConfig);
   }
 
   public getConfigPath(): string {
@@ -78,33 +88,54 @@ export class ConfigManager {
         this.currentConfig = this.mergeConfig(DEFAULT_CONFIG, parsed);
       } catch (err) {
         console.warn(`[ConfigManager] 读取配置文件失败，使用默认配置: ${(err as Error).message}`);
-        this.currentConfig = { ...DEFAULT_CONFIG };
+        this.currentConfig = deepClone(DEFAULT_CONFIG);
       }
     } else {
-      this.currentConfig = { ...DEFAULT_CONFIG };
-      this.saveConfig(this.currentConfig);
+      this.currentConfig = deepClone(DEFAULT_CONFIG);
+      try {
+        this.saveConfig(this.currentConfig);
+      } catch (saveErr) {
+        console.warn(`[ConfigManager] 自动生成默认配置文件警告: ${(saveErr as Error).message}`);
+      }
     }
-    return this.currentConfig;
+    return deepClone(this.currentConfig);
   }
 
   public saveConfig(newConfig: Partial<DevHubConfig>): DevHubConfig {
-    const merged = this.mergeConfig(this.currentConfig, newConfig);
-    const dir = path.dirname(this.configPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    try {
+      const merged = this.mergeConfig(this.currentConfig, newConfig);
+      const dir = path.dirname(this.configPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(this.configPath, JSON.stringify(merged, null, 2), 'utf-8');
+      this.currentConfig = merged;
+      return deepClone(this.currentConfig);
+    } catch (err) {
+      throw new Error(`保存配置文件失败 (${this.configPath}): ${(err as Error).message}`);
     }
-    fs.writeFileSync(this.configPath, JSON.stringify(merged, null, 2), 'utf-8');
-    this.currentConfig = merged;
-    return this.currentConfig;
   }
 
   private mergeConfig(base: DevHubConfig, incoming: any): DevHubConfig {
-    return {
-      ...base,
+    const baseCopy = deepClone(base);
+    const result: DevHubConfig = {
+      ...baseCopy,
       ...incoming,
-      api: { ...base.api, ...(incoming?.api || {}) },
-      filter: { ...base.filter, ...(incoming?.filter || {}) },
-      workflow: { ...base.workflow, ...(incoming?.workflow || {}) },
+      api: { ...baseCopy.api, ...(incoming?.api || {}) },
+      filter: {
+        ...baseCopy.filter,
+        ...(incoming?.filter || {}),
+        projectIds: incoming?.filter?.projectIds ? [...incoming.filter.projectIds] : baseCopy.filter.projectIds,
+        fetchStatuses: incoming?.filter?.fetchStatuses ? [...incoming.filter.fetchStatuses] : baseCopy.filter.fetchStatuses,
+        types: incoming?.filter?.types ? [...incoming.filter.types] : baseCopy.filter.types,
+      },
+      workflow: { ...baseCopy.workflow, ...(incoming?.workflow || {}) },
     };
+
+    if (result.port && (result.port < 1 || result.port > 65535)) {
+      result.port = 3780;
+    }
+    return result;
   }
 }
+

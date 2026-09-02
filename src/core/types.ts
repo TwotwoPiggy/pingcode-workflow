@@ -21,7 +21,10 @@ export interface PingCodeWorkflowConfig {
   completedTargetStatus: string; // 完成时对应的 PingCode 目标状态，如 "待部署" 或 "待测试"
   autoStatusTransition: boolean; // 是否在完成时自动回写 PingCode 状态
   openInVsCodeOnStart?: boolean; // 流转为 in_progress 时是否自动在 VSCode 打开
+  enableFileWatcher?: boolean; // 是否开启本地文件变动实时监听与推流 (默认 true)
+  downloadAssets?: boolean; // 是否自动下载富文本图片与附件到本地 assets/ 目录 (默认 true)
 }
+
 
 export interface DevHubConfig {
   api: PingCodeApiConfig;

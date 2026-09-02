@@ -73,8 +73,35 @@
       </div>
     </section>
 
+    <!-- 实时检索与多维筛选工具栏 -->
+    <section class="filter-toolbar">
+      <div class="search-input-group">
+        <span class="search-icon">🔍</span>
+        <input type="text" id="inputSearch" placeholder="搜索任务编号、标题、项目或负责人... (按 / 聚焦)" autocomplete="off">
+        <button class="btn-clear-search" id="btnClearSearch" title="清空搜索" style="display:none;">&times;</button>
+      </div>
+
+      <div class="filter-pills-group">
+        <span class="pill-label">类型:</span>
+        <button class="filter-pill active" data-filter="type" data-value="all">全部</button>
+        <button class="filter-pill" data-filter="type" data-value="bug">🐛 缺陷</button>
+        <button class="filter-pill" data-filter="type" data-value="story">✨ 需求</button>
+        <button class="filter-pill" data-filter="type" data-value="task">📋 任务</button>
+      </div>
+
+      <div class="filter-pills-group">
+        <span class="pill-label">优先级:</span>
+        <button class="filter-pill active" data-filter="priority" data-value="all">全部</button>
+        <button class="filter-pill" data-filter="priority" data-value="high">🔥 紧急/高</button>
+        <button class="filter-pill" data-filter="priority" data-value="normal">普通/中低</button>
+      </div>
+
+      <div class="filter-match-count" id="filterMatchCount">匹配 0 项</div>
+    </section>
+
     <!-- 看板主体容器 -->
     <main class="kanban-container">
+
       <!-- 待开发列 -->
       <div class="kanban-column" id="colPending">
         <div class="column-header">
@@ -179,7 +206,18 @@
               <span>启用 Mock 演示模式 (离线测试)</span>
             </label>
           </div>
+          <div class="form-row checkbox-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="cfgEnableWatcher" checked>
+              <span>开启本地文件变动实时监听 (SSE 推流)</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="cfgDownloadAssets" checked>
+              <span>自动下载富文本图片与附件 (离线化)</span>
+            </label>
+          </div>
           <div class="test-result" id="testResultBox" style="display:none;"></div>
+
         </div>
         <div class="modal-footer">
           <button class="btn btn-secondary" id="btnTestConn">测试连接</button>

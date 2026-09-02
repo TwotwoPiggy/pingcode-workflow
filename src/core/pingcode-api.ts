@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { DevHubConfig, PingCodeWorkItem } from './types.js';
 
 interface TokenResponse {
@@ -6,10 +8,12 @@ interface TokenResponse {
   expires_in: number;
 }
 
+
 export class PingCodeClient {
   private config: DevHubConfig;
   private token: string | null = null;
   private tokenExpiresAt: number = 0;
+  private tokenPromise: Promise<string> | null = null;
 
   constructor(config: DevHubConfig) {
     this.config = config;
@@ -19,130 +23,184 @@ export class PingCodeClient {
     this.config = newConfig;
     this.token = null;
     this.tokenExpiresAt = 0;
+    this.tokenPromise = null;
   }
 
   /**
    * 获取或刷新 Access Token (Client Credentials 模式)
+   * 采用 POST 请求体传递凭据 (RFC 6749)，并引入 Promise 锁解决并发刷新惊群效应
    */
-  public async getAccessToken(): Promise<string> {
-    if (this.config.mockMode) {
+  public async getAccessToken(customConfig?: Partial<DevHubConfig>): Promise<string> {
+    const cfg = customConfig
+      ? { ...this.config, ...customConfig, api: { ...this.config.api, ...(customConfig.api || {}) } }
+      : this.config;
+
+    if (cfg.mockMode) {
       return 'mock-access-token-12345';
     }
 
     const now = Date.now();
-    if (this.token && this.tokenExpiresAt > now + 60000) {
+    if (!customConfig && this.token && this.tokenExpiresAt > now + 60000) {
       return this.token;
     }
 
-    const { baseUrl, clientId, clientSecret, timeoutMs = 15000 } = this.config.api;
-    if (!clientId || !clientSecret) {
-      throw new Error('未配置 PingCode Client ID 或 Client Secret，请前往设置页面配置');
+    if (!customConfig && this.tokenPromise) {
+      return this.tokenPromise;
     }
 
-    const url = new URL('/v1/auth/token', baseUrl);
-    url.searchParams.set('grant_type', 'client_credentials');
-    url.searchParams.set('client_id', clientId);
-    url.searchParams.set('client_secret', clientSecret);
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const resp = await fetch(url.toString(), {
-        method: 'GET',
-        headers: { 'Accept': 'application/json' },
-        signal: controller.signal,
-      });
-
-      if (!resp.ok) {
-        const errorText = await resp.text();
-        throw new Error(`PingCode 鉴权失败 [${resp.status}]: ${errorText}`);
+    const fetchTokenFn = async (): Promise<string> => {
+      const { baseUrl, clientId, clientSecret, timeoutMs = 15000 } = cfg.api;
+      if (!clientId || !clientSecret) {
+        throw new Error('未配置 PingCode Client ID 或 Client Secret，请前往设置页面配置');
       }
 
-      const data = (await resp.json()) as TokenResponse;
-      this.token = data.access_token;
-      this.tokenExpiresAt = now + (data.expires_in || 7200) * 1000;
-      return this.token;
-    } finally {
-      clearTimeout(timer);
+      const url = new URL('/v1/auth/token', baseUrl);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const resp = await fetch(url.toString(), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Accept': 'application/json',
+          },
+          body: new URLSearchParams({
+            grant_type: 'client_credentials',
+            client_id: clientId,
+            client_secret: clientSecret,
+          }),
+          signal: controller.signal,
+        });
+
+        if (!resp.ok) {
+          const errorText = await resp.text();
+          throw new Error(`PingCode 鉴权失败 [${resp.status}]: ${errorText}`);
+        }
+
+        const data = (await resp.json()) as TokenResponse;
+        if (!customConfig) {
+          this.token = data.access_token;
+          this.tokenExpiresAt = now + (data.expires_in || 7200) * 1000;
+        }
+        return data.access_token;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    if (!customConfig) {
+      this.tokenPromise = fetchTokenFn().finally(() => {
+        this.tokenPromise = null;
+      });
+      return this.tokenPromise;
     }
+
+    return fetchTokenFn();
   }
 
   /**
-   * 搜索并获取分配给当前用户/符合筛选条件的任务清单
+   * 搜索并获取分配给当前用户/符合筛选条件的任务清单 (带全量分页拉取)
    */
-  public async searchWorkItems(): Promise<PingCodeWorkItem[]> {
-    if (this.config.mockMode) {
-      return this.getMockWorkItems();
+  public async searchWorkItems(customConfig?: Partial<DevHubConfig>): Promise<PingCodeWorkItem[]> {
+    const cfg = customConfig
+      ? {
+          ...this.config,
+          ...customConfig,
+          api: { ...this.config.api, ...(customConfig.api || {}) },
+          filter: { ...this.config.filter, ...(customConfig.filter || {}) },
+        }
+      : this.config;
+
+    const { projectIds, assignee, fetchStatuses, types } = cfg.filter;
+    const allItems: PingCodeWorkItem[] = [];
+
+    if (cfg.mockMode) {
+      allItems.push(...this.getMockWorkItems());
+    } else {
+      const token = await this.getAccessToken(customConfig);
+      const { baseUrl, timeoutMs = 15000 } = cfg.api;
+
+      const filterObj: Record<string, any> = {};
+
+
+      if (projectIds && projectIds.length > 0) {
+        filterObj['project.id'] = { in: projectIds };
+      }
+
+      if (assignee && assignee.trim() !== '') {
+        filterObj['assignee.id'] = { in: [assignee.trim()] };
+      }
+
+      const pageSize = 50;
+      let pageIndex = 0;
+      const maxPages = 20; // 最多拉取 1000 条
+
+      while (pageIndex < maxPages) {
+        const searchPayload = {
+          mode: 'query',
+          payload: {
+            filter: Object.keys(filterObj).length > 0 ? filterObj : undefined,
+            include_deleted: false,
+            include_archived: false,
+            page_size: pageSize,
+            page_index: pageIndex,
+          },
+        };
+
+        const url = new URL('/v1/pjm/workitems/search', baseUrl);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+        try {
+          const resp = await fetch(url.toString(), {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${token}`,
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+            },
+            body: JSON.stringify(searchPayload),
+            signal: controller.signal,
+          });
+
+          if (!resp.ok) {
+            const err = await resp.text();
+            throw new Error(`获取 PingCode 任务失败 [${resp.status}]: ${err}`);
+          }
+
+          const result = await resp.json();
+          const pageItems: PingCodeWorkItem[] = (result.values || []) as PingCodeWorkItem[];
+          allItems.push(...pageItems);
+
+          if (pageItems.length < pageSize || (result.total !== undefined && allItems.length >= result.total)) {
+            break;
+          }
+          pageIndex++;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
     }
 
-    const token = await this.getAccessToken();
-    const { baseUrl, timeoutMs = 15000 } = this.config.api;
-    const { projectIds, assignee, fetchStatuses, types } = this.config.filter;
+    let items = allItems;
 
-    const filterObj: Record<string, any> = {};
 
-    if (projectIds && projectIds.length > 0) {
-      filterObj['project.id'] = { in: projectIds };
-    }
-
-    if (assignee && assignee.trim() !== '') {
-      filterObj['assignee.id'] = { in: [assignee.trim()] };
-    }
-
-    const searchPayload = {
-      mode: 'query',
-      payload: {
-        filter: Object.keys(filterObj).length > 0 ? filterObj : undefined,
-        include_deleted: false,
-        include_archived: false,
-        page_size: 50,
-        page_index: 0,
-      },
-    };
-
-    const url = new URL('/v1/pjm/workitems/search', baseUrl);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const resp = await fetch(url.toString(), {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-        },
-        body: JSON.stringify(searchPayload),
-        signal: controller.signal,
+    // 本地基于状态和类型做进一步过滤
+    if (fetchStatuses && fetchStatuses.length > 0) {
+      const allowedStatuses = new Set(fetchStatuses.map(s => s.trim().toLowerCase()));
+      items = items.filter(item => {
+        const stateName = item.state?.name?.trim().toLowerCase() || '';
+        return allowedStatuses.has(stateName) || allowedStatuses.has(item.state?.type?.toLowerCase() || '');
       });
-
-      if (!resp.ok) {
-        const err = await resp.text();
-        throw new Error(`获取 PingCode 任务失败 [${resp.status}]: ${err}`);
-      }
-
-      const result = await resp.json();
-      let items: PingCodeWorkItem[] = (result.values || []) as PingCodeWorkItem[];
-
-      // 本地基于状态和类型做进一步过滤
-      if (fetchStatuses && fetchStatuses.length > 0) {
-        const allowedStatuses = new Set(fetchStatuses.map(s => s.trim().toLowerCase()));
-        items = items.filter(item => {
-          const stateName = item.state?.name?.trim().toLowerCase() || '';
-          return allowedStatuses.has(stateName) || allowedStatuses.has(item.state?.type?.toLowerCase() || '');
-        });
-      }
-
-      if (types && types.length > 0) {
-        const allowedTypes = new Set(types.map(t => t.trim().toLowerCase()));
-        items = items.filter(item => allowedTypes.has(item.type?.toLowerCase() || ''));
-      }
-
-      return items;
-    } finally {
-      clearTimeout(timer);
     }
+
+    if (types && types.length > 0) {
+      const allowedTypes = new Set(types.map(t => t.trim().toLowerCase()));
+      items = items.filter(item => allowedTypes.has(item.type?.toLowerCase() || ''));
+    }
+
+    return items;
   }
 
   /**
@@ -158,7 +216,7 @@ export class PingCodeClient {
 
     const token = await this.getAccessToken();
     const { baseUrl, timeoutMs = 15000 } = this.config.api;
-    const url = new URL(`/v1/pjm/workitems/${workItemId}`, baseUrl);
+    const url = new URL(`/v1/pjm/workitems/${encodeURIComponent(workItemId)}`, baseUrl);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -174,7 +232,8 @@ export class PingCodeClient {
       });
 
       if (!resp.ok) {
-        throw new Error(`获取任务 ${workItemId} 详情失败 [${resp.status}]`);
+        const errText = await resp.text();
+        throw new Error(`获取任务 ${workItemId} 详情失败 [${resp.status}]: ${errText}`);
       }
 
       return (await resp.json()) as PingCodeWorkItem;
@@ -192,53 +251,59 @@ export class PingCodeClient {
       return true;
     }
 
-    const token = await this.getAccessToken();
-    const { baseUrl, timeoutMs = 15000 } = this.config.api;
-    const url = new URL(`/v1/pjm/workitems/${workItemId}`, baseUrl);
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
     try {
-      const resp = await fetch(url.toString(), {
-        method: 'PATCH',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-        },
-        body: JSON.stringify({
-          state: { id: targetStateIdOrName },
-        }),
-        signal: controller.signal,
-      });
+      const token = await this.getAccessToken();
+      const { baseUrl, timeoutMs = 15000 } = this.config.api;
+      const url = new URL(`/v1/pjm/workitems/${encodeURIComponent(workItemId)}`, baseUrl);
 
-      if (!resp.ok) {
-        const err = await resp.text();
-        console.warn(`[PingCodeClient] 回写工作项状态失败 [${resp.status}]: ${err}`);
-        return false;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const resp = await fetch(url.toString(), {
+          method: 'PATCH',
+          headers: {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+          },
+          body: JSON.stringify({
+            state: { id: targetStateIdOrName },
+          }),
+          signal: controller.signal,
+        });
+
+        if (!resp.ok) {
+          const err = await resp.text();
+          console.warn(`[PingCodeClient] 回写工作项状态失败 [${resp.status}]: ${err}`);
+          return false;
+        }
+        return true;
+      } finally {
+        clearTimeout(timer);
       }
-      return true;
-    } finally {
-      clearTimeout(timer);
+    } catch (netErr) {
+      console.warn(`[PingCodeClient] 回写工作项网络异常: ${(netErr as Error).message}`);
+      return false;
     }
   }
 
   /**
-   * 测试连接与鉴权
+   * 测试连接与鉴权 (支持临时表单配置测试)
    */
-  public async testConnection(): Promise<{ success: boolean; message: string; data?: any }> {
-    if (this.config.mockMode) {
+  public async testConnection(customConfig?: Partial<DevHubConfig>): Promise<{ success: boolean; message: string; data?: any }> {
+    const isMock = customConfig?.mockMode ?? this.config.mockMode;
+    if (isMock) {
       return { success: true, message: 'Mock 模式连接正常（预置 4 条敏捷开发工作项与缺陷）' };
     }
 
     try {
-      const token = await this.getAccessToken();
-      const items = await this.searchWorkItems();
+      const token = await this.getAccessToken(customConfig);
+      const items = await this.searchWorkItems(customConfig);
       return {
         success: true,
         message: `连接成功！已授权并成功检索到 ${items.length} 条待办工作项`,
-        data: { tokenPreview: token.substring(0, 8) + '...', count: items.length },
+        data: { tokenPreview: token.substring(0, 6) + '***', count: items.length },
       };
     } catch (err) {
       return {
@@ -247,6 +312,63 @@ export class PingCodeClient {
       };
     }
   }
+
+  /**
+   * 下载富文本中的图片/附件并保存到本地指定路径
+   */
+  public async downloadAsset(url: string, targetPath: string): Promise<boolean> {
+    if (!url || typeof url !== 'string') return false;
+
+    if (this.config.mockMode) {
+      try {
+        const dir = path.dirname(targetPath);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(targetPath, Buffer.from('/* mock image placeholder */'), 'utf-8');
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    try {
+      const headers: Record<string, string> = { 'Accept': '*/*' };
+      const { baseUrl, timeoutMs = 15000 } = this.config.api;
+
+      // 如果属于 PingCode 内部资源，自动携带 Bearer Token
+      if (url.startsWith('/') || (baseUrl && url.startsWith(baseUrl)) || url.includes('pingcode.com')) {
+        const token = await this.getAccessToken();
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+
+      const fullUrl = url.startsWith('/') ? new URL(url, baseUrl).toString() : url;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const resp = await fetch(fullUrl, { headers, signal: controller.signal });
+        if (!resp.ok) {
+          console.warn(`[PingCodeClient] 下载资源失败 [${resp.status}]: ${url}`);
+          return false;
+        }
+
+        const arrayBuffer = await resp.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
+        const dir = path.dirname(targetPath);
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        fs.writeFileSync(targetPath, buffer);
+        return true;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      console.warn(`[PingCodeClient] 下载资源异常 ${url}: ${(err as Error).message}`);
+      return false;
+    }
+  }
+
+
 
   /**
    * 提供给开发测试与离线演示的 Mock 数据集

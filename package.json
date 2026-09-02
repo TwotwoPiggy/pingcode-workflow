@@ -1,6 +1,7 @@
 {
   "name": "pingcode-devhub",
-  "version": "1.0.0",
+  "version": "1.1.0",
+
   "type": "module",
   "description": "PingCode 智能研发协同中枢：支持 OpenAPI 任务抓取、Markdown 转换、Qoder/Copilot 全自动/MCP/Prompt 驱动、本地四态流转与发版归档",
   "main": "dist/index.js",

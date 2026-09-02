@@ -54,8 +54,8 @@ describe('TaskStore 状态机与生命周期测试', () => {
     },
   ];
 
-  it('应该正确保存传入的 PingCode 任务到 pending 目录', () => {
-    const res = store.saveIncomingWorkItems(mockItems);
+  it('应该正确保存传入的 PingCode 任务到 pending 目录', async () => {
+    const res = await store.saveIncomingWorkItems(mockItems);
     expect(res.created).toBe(2);
 
     const tasks = store.getAllTasks();
@@ -64,12 +64,12 @@ describe('TaskStore 状态机与生命周期测试', () => {
     expect(tasks.some(t => t.identifier === 'BUG-202' && t.status === 'pending')).toBe(true);
   });
 
-  it('应该具备幂等性，不覆盖已在进行中或已完成的任务', () => {
-    store.saveIncomingWorkItems(mockItems);
+  it('应该具备幂等性，不覆盖已在进行中或已完成的任务', async () => {
+    await store.saveIncomingWorkItems(mockItems);
     store.transitionTask('TASK-101', 'in_progress');
 
     // 再次同步
-    const res2 = store.saveIncomingWorkItems(mockItems);
+    const res2 = await store.saveIncomingWorkItems(mockItems);
     expect(res2.created).toBe(0);
     expect(res2.skipped).toBe(2);
 
@@ -77,8 +77,9 @@ describe('TaskStore 状态机与生命周期测试', () => {
     expect(task101?.task.status).toBe('in_progress');
   });
 
-  it('应该支持任务在四态之间流转 (pending -> in_progress -> completed -> archived)', () => {
-    store.saveIncomingWorkItems(mockItems);
+  it('应该支持任务在四态之间流转 (pending -> in_progress -> completed -> archived)', async () => {
+    await store.saveIncomingWorkItems(mockItems);
+
 
     // 1. 开始开发
     const t1 = store.transitionTask('TASK-101', 'in_progress');

@@ -42,4 +42,22 @@ describe('MarkdownEngine 单元测试', () => {
     expect(prompt).toContain('【任务标题】: 修复登录并发死锁缺陷');
     expect(prompt).toContain('【你的行动目标】:');
   });
+
+  it('应该正确从 HTML 中提取全部图片 URL', () => {
+    const html = '<p>截图如下：</p><img src="https://open.pingcode.com/api/v1/files/abc123" /><p>还有一张</p><img src="https://cdn.example.com/img2.png" alt="test">';
+    const urls = engine.extractImageUrls(html);
+    expect(urls.length).toBe(2);
+    expect(urls[0]).toBe('https://open.pingcode.com/api/v1/files/abc123');
+    expect(urls[1]).toBe('https://cdn.example.com/img2.png');
+  });
+
+  it('应该将远程图片 URL 替换为本地相对路径并转换 Markdown', () => {
+    const html = '<p>缺陷截图：</p><img src="https://open.pingcode.com/api/v1/files/abc123" />';
+    const map = new Map<string, string>();
+    map.set('https://open.pingcode.com/api/v1/files/abc123', '../assets/DEV-101/img_1.png');
+
+    const md = engine.htmlToMarkdown(html, map);
+    expect(md).toContain('../assets/DEV-101/img_1.png');
+  });
 });
+

@@ -5,3 +5,8 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+pingcode.config.json
+.tasks/
+releases/
+.test_*
+

@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import { ConfigManager } from '../core/config.js';
@@ -10,15 +10,25 @@ import { TaskScheduler } from '../core/scheduler.js';
 import { ReleaseNotesGenerator } from '../core/release-notes.js';
 import { TaskWorkflowStatus } from '../core/types.js';
 
+import { TaskFileWatcher } from '../core/file-watcher.js';
+import { EventBroadcaster } from './events.js';
+import { GitHelper } from '../core/git-helper.js';
+
+
 export function createApiRouter(
   configManager: ConfigManager,
   client: PingCodeClient,
   taskStore: TaskStore,
   markdownEngine: MarkdownEngine,
   scheduler: TaskScheduler,
-  releaseGen: ReleaseNotesGenerator
+  releaseGen: ReleaseNotesGenerator,
+  fileWatcher?: TaskFileWatcher,
+  eventBroadcaster?: EventBroadcaster
 ): Router {
   const router = Router();
+
+  const validStatuses: TaskWorkflowStatus[] = ['pending', 'in_progress', 'completed', 'archived'];
+
 
   // 1. 获取所有任务
   router.get('/tasks', (req: Request, res: Response) => {
@@ -55,8 +65,11 @@ export function createApiRouter(
         syncToPingCode?: boolean;
       };
 
-      if (!targetStatus) {
-        return res.status(400).json({ success: false, error: '缺少 targetStatus 参数' });
+      if (!targetStatus || !validStatuses.includes(targetStatus)) {
+        return res.status(400).json({
+          success: false,
+          error: `缺少或无效的 targetStatus 参数，支持的状态为: ${validStatuses.join(', ')}`,
+        });
       }
 
       const updated = taskStore.transitionTask(id, targetStatus);
@@ -71,7 +84,7 @@ export function createApiRouter(
 
       // 如果流转到 in_progress 且开启了自动唤起 VSCode
       if (targetStatus === 'in_progress' && config.workflow.openInVsCodeOnStart) {
-        exec(`code "${updated.filePath}"`, err => {
+        execFile('code', [updated.filePath], { shell: true }, err => {
           if (err) console.warn('[VSCode Open Warn]:', err.message);
         });
       }
@@ -120,7 +133,7 @@ export function createApiRouter(
       }
 
       const winPath = path.resolve(found.fullPath);
-      exec(`code "${winPath}"`, err => {
+      execFile('code', [winPath], { shell: true }, err => {
         if (err) {
           console.warn('[VSCode Open]', err.message);
         }
@@ -133,7 +146,7 @@ export function createApiRouter(
     }
   });
 
-  // 5. 在 Windows 资源管理器中打开定位
+  // 5. 在系统资源管理器中打开定位
   router.post('/tasks/:id/open-dir', (req: Request, res: Response) => {
     try {
       const { id } = req.params;
@@ -143,9 +156,19 @@ export function createApiRouter(
       }
 
       const winPath = path.resolve(found.fullPath);
-      exec(`explorer.exe /select,"${winPath}"`, err => {
-        if (err) console.warn('[Explorer Open]', err.message);
-      });
+      if (process.platform === 'win32') {
+        execFile('explorer.exe', [`/select,${winPath}`], err => {
+          if (err) console.warn('[Explorer Open]', err.message);
+        });
+      } else if (process.platform === 'darwin') {
+        execFile('open', ['-R', winPath], err => {
+          if (err) console.warn('[Finder Open]', err.message);
+        });
+      } else {
+        execFile('xdg-open', [path.dirname(winPath)], err => {
+          if (err) console.warn('[File Manager Open]', err.message);
+        });
+      }
 
       res.json({ success: true, filePath: winPath });
     } catch (err) {
@@ -178,7 +201,24 @@ export function createApiRouter(
     }
   });
 
+  // 6.1 获取推荐的 Git 分支名与 Conventional Commit 规范
+  router.get('/tasks/:id/git-info', (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const found = taskStore.findTask(id);
+      if (!found) {
+        return res.status(404).json({ success: false, error: `任务 ${id} 不存在` });
+      }
+
+      const gitInfo = GitHelper.getGitInfo(found.task);
+      res.json({ success: true, gitInfo });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
   // 7. 配置管理
+
   router.get('/config', (req: Request, res: Response) => {
     const conf = configManager.getConfig();
     // 隐藏 secret 关键位
@@ -205,6 +245,16 @@ export function createApiRouter(
       client.updateConfig(saved);
       if (newConfig.workflow?.taskDir) {
         taskStore.updateBaseDir(newConfig.workflow.taskDir);
+        if (fileWatcher) {
+          fileWatcher.updateBaseDir(newConfig.workflow.taskDir);
+        }
+      }
+      if (saved.workflow?.enableFileWatcher !== undefined && fileWatcher) {
+        if (saved.workflow.enableFileWatcher) {
+          fileWatcher.start();
+        } else {
+          fileWatcher.stop();
+        }
       }
       if (saved.pollIntervalMinutes !== undefined) {
         scheduler.startPolling(saved.pollIntervalMinutes);
@@ -216,17 +266,68 @@ export function createApiRouter(
     }
   });
 
-  // 8. 连通性测试
+  // 8. 连通性测试 (支持无副作用传入临时表单配置测试)
   router.post('/config/test', async (req: Request, res: Response) => {
     try {
-      const result = await client.testConnection();
+      let testPayload = req.body && Object.keys(req.body).length > 0 ? req.body : undefined;
+      if (testPayload?.api?.clientSecret && testPayload.api.clientSecret.includes('****')) {
+        const current = configManager.getConfig();
+        testPayload = {
+          ...testPayload,
+          api: {
+            ...testPayload.api,
+            clientSecret: current.api.clientSecret,
+          },
+        };
+      }
+      const result = await client.testConnection(testPayload);
       res.json(result);
     } catch (err) {
       res.json({ success: false, message: (err as Error).message });
     }
   });
 
-  // 9. 轮询状态
+  // 9. SSE 实时推流
+  router.get('/events', (req: Request, res: Response) => {
+    if (eventBroadcaster) {
+      eventBroadcaster.addClient(res);
+    } else {
+      res.status(503).json({ success: false, error: 'SSE events broadcaster not initialized' });
+    }
+  });
+
+  // 10. 文件系统监听器状态与控制开关
+  router.get('/watcher/status', (req: Request, res: Response) => {
+    res.json({
+      success: true,
+      active: fileWatcher ? fileWatcher.isActive() : false,
+      clientCount: eventBroadcaster ? eventBroadcaster.getClientCount() : 0,
+    });
+  });
+
+  router.post('/watcher/toggle', (req: Request, res: Response) => {
+    const { enabled } = req.body;
+    if (fileWatcher) {
+      if (enabled) {
+        fileWatcher.start();
+      } else {
+        fileWatcher.stop();
+      }
+    }
+    const current = configManager.getConfig();
+    configManager.saveConfig({
+      workflow: {
+        ...current.workflow,
+        enableFileWatcher: !!enabled,
+      },
+    });
+    res.json({
+      success: true,
+      active: fileWatcher ? fileWatcher.isActive() : false,
+    });
+  });
+
+  // 11. 轮询状态
   router.get('/sync/status', (req: Request, res: Response) => {
     res.json({ success: true, status: scheduler.getStatus() });
   });
@@ -241,10 +342,14 @@ export function createApiRouter(
     res.json({ success: true, status: scheduler.getStatus() });
   });
 
+
   // 10. Release Notes
   router.get('/release/draft', (req: Request, res: Response) => {
     try {
       const version = (req.query.version as string) || 'v1.0.0';
+      if (!/^v?[0-9a-zA-Z._-]+$/.test(version) || version.includes('..')) {
+        return res.status(400).json({ success: false, error: '版本号格式不合法' });
+      }
       const draft = releaseGen.generateDraft(version);
       res.json({ success: true, draft });
     } catch (err) {
@@ -255,6 +360,10 @@ export function createApiRouter(
   router.post('/release/publish', (req: Request, res: Response) => {
     try {
       const { version = 'v1.0.0', saveToFile = true } = req.body;
+      if (!/^v?[0-9a-zA-Z._-]+$/.test(version) || version.includes('..')) {
+        return res.status(400).json({ success: false, error: '版本号格式不合法，仅支持字母、数字、点、下划线及短横线' });
+      }
+
       const draft = releaseGen.generateDraft(version);
 
       if (saveToFile) {
@@ -275,3 +384,4 @@ export function createApiRouter(
 
   return router;
 }
+

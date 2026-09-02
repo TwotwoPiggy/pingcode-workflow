@@ -5,6 +5,8 @@ import { TaskStore } from './core/task-store.js';
 import { MarkdownEngine } from './core/markdown-engine.js';
 import { TaskScheduler } from './core/scheduler.js';
 import { ReleaseNotesGenerator } from './core/release-notes.js';
+import { TaskFileWatcher } from './core/file-watcher.js';
+import { EventBroadcaster } from './server/events.js';
 import { createApp } from './server/app.js';
 import open from 'open';
 
@@ -30,6 +32,22 @@ async function bootstrap() {
   const scheduler = new TaskScheduler(configManager, client, taskStore);
   const releaseGen = new ReleaseNotesGenerator(taskStore);
 
+  // 初始化实时推流与本地文件系统监听器
+  const eventBroadcaster = new EventBroadcaster();
+  const fileWatcher = new TaskFileWatcher(config.workflow.taskDir);
+
+  fileWatcher.onChange((event) => {
+    eventBroadcaster.broadcast('tasks_updated', {
+      eventType: event.eventType,
+      filename: event.filename,
+      timestamp: Date.now(),
+    });
+  });
+
+  if (config.workflow.enableFileWatcher !== false) {
+    fileWatcher.start();
+  }
+
   // 启动后台定时轮询 (如果配置了 pollIntervalMinutes > 0)
   if (config.pollIntervalMinutes && config.pollIntervalMinutes > 0) {
     scheduler.startPolling(config.pollIntervalMinutes);
@@ -44,16 +62,20 @@ async function bootstrap() {
     taskStore,
     markdownEngine,
     scheduler,
-    releaseGen
+    releaseGen,
+    fileWatcher,
+    eventBroadcaster
   );
 
   const port = config.port || 3780;
-  const server = app.listen(port, async () => {
+  const host = '127.0.0.1';
+  const server = app.listen(port, host, async () => {
     const url = `http://localhost:${port}`;
     console.log(`\n======================================================`);
     console.log(`🚀 PingCode DevHub 控制台已成功启动！`);
     console.log(`🌐 访问地址: ${url}`);
     console.log(`📁 任务目录: ${config.workflow.taskDir}`);
+    console.log(`📡 实时监听: ${fileWatcher.isActive() ? '已开启 (SSE)' : '已暂停'}`);
     console.log(`🔌 MCP 服务命令: npm run mcp (可配置至 VSCode / Qoder)`);
     console.log(`======================================================\n`);
 
@@ -70,6 +92,8 @@ async function bootstrap() {
   // 优雅退出处理
   const shutdown = () => {
     console.log('\n🛑 正在停止 PingCode DevHub 服务...');
+    fileWatcher.stop();
+    eventBroadcaster.closeAll();
     scheduler.stopPolling();
     server.close(() => {
       console.log('✅ 服务已安全关闭');
@@ -81,7 +105,4 @@ async function bootstrap() {
   process.on('SIGTERM', shutdown);
 }
 
-bootstrap().catch(err => {
-  console.error('❌ 启动失败:', err);
-  process.exit(1);
-});
+

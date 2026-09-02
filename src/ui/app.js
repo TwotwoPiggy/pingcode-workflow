@@ -4,8 +4,14 @@
 
   // 状态变量
   let tasks = [];
+  let currentGrouped = {};
   let currentConfig = null;
   let syncStatus = null;
+  let filterState = {
+    search: '',
+    type: 'all',
+    priority: 'all',
+  };
 
   // DOM 元素引用
   const countPending = document.getElementById('countPending');
@@ -23,8 +29,13 @@
   const listCompleted = document.getElementById('listCompleted');
   const listArchived = document.getElementById('listArchived');
 
+  const inputSearch = document.getElementById('inputSearch');
+  const btnClearSearch = document.getElementById('btnClearSearch');
+  const filterMatchCount = document.getElementById('filterMatchCount');
+
   const pollingBadge = document.getElementById('pollingBadge');
   const pollingText = document.getElementById('pollingText');
+
 
   const btnSync = document.getElementById('btnSync');
   const btnRelease = document.getElementById('btnRelease');
@@ -47,9 +58,12 @@
 
   const toastContainer = document.getElementById('toastContainer');
 
+  let eventSource = null;
+
   // --- 初始化与数据加载 ---
   async function init() {
     bindEvents();
+    setupSSE();
     await loadTasks();
     await loadConfig();
     await loadSyncStatus();
@@ -57,28 +71,61 @@
     setInterval(loadSyncStatus, 15000);
   }
 
+  // SSE 实时推流连接 (文件变动毫秒级感知)
+  function setupSSE() {
+    if (!window.EventSource) return;
+    if (eventSource) {
+      try { eventSource.close(); } catch {}
+    }
+    try {
+      eventSource = new EventSource(`${API_BASE}/events`);
+      eventSource.addEventListener('tasks_updated', (e) => {
+        loadTasks();
+      });
+      eventSource.onerror = () => {
+        // 连接断开时，浏览器内部会自动重试
+      };
+    } catch (err) {
+      console.warn('SSE 初始化异常:', err);
+    }
+  }
+
+
   // 加载任务列表
   async function loadTasks() {
     try {
       const res = await fetch(`${API_BASE}/tasks`);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
       const data = await res.json();
       if (data.success) {
         tasks = data.tasks || [];
-        renderKanban(data.grouped || {});
+        currentGrouped = data.grouped || {};
+        renderKanban(currentGrouped);
+      } else {
+        showToast('加载任务列表失败: ' + (data.error || '未知错误'), 'error');
       }
     } catch (err) {
       showToast('加载任务列表失败: ' + err.message, 'error');
     }
   }
 
+  // 重新按当前筛选条件渲染
+  function renderFilteredKanban() {
+    renderKanban(currentGrouped);
+  }
+
   // 加载系统配置
   async function loadConfig() {
     try {
       const res = await fetch(`${API_BASE}/config`);
-      const data = await res.json();
-      if (data.success) {
-        currentConfig = data.config;
-        populateSettingsForm(currentConfig);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success) {
+          currentConfig = data.config;
+          populateSettingsForm(currentConfig);
+        }
       }
     } catch (err) {
       console.warn('加载配置失败:', err);
@@ -89,10 +136,12 @@
   async function loadSyncStatus() {
     try {
       const res = await fetch(`${API_BASE}/sync/status`);
-      const data = await res.json();
-      if (data.success) {
-        syncStatus = data.status;
-        renderPollingStatus(syncStatus);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success) {
+          syncStatus = data.status;
+          renderPollingStatus(syncStatus);
+        }
       }
     } catch (err) {
       console.warn('加载轮询状态失败:', err);
@@ -111,25 +160,72 @@
     }
   }
 
-  // 渲染四态看板
+  // 渲染四态看板 (含前端多维过滤)
   function renderKanban(grouped) {
-    const pendingList = grouped.pending || [];
-    const inProgressList = grouped.in_progress || [];
-    const completedList = grouped.completed || [];
-    const archivedList = grouped.archived || [];
+    const rawPending = grouped.pending || [];
+    const rawInProgress = grouped.in_progress || [];
+    const rawCompleted = grouped.completed || [];
+    const rawArchived = grouped.archived || [];
 
-    // 更新指标与 Badge
-    countPending.textContent = pendingList.length;
-    badgePending.textContent = pendingList.length;
+    // 更新指标与 Badge (真实全量总数)
+    countPending.textContent = rawPending.length;
+    badgePending.textContent = rawPending.length;
+    countInProgress.textContent = rawInProgress.length;
+    badgeInProgress.textContent = rawInProgress.length;
+    countCompleted.textContent = rawCompleted.length;
+    badgeCompleted.textContent = rawCompleted.length;
+    countArchived.textContent = rawArchived.length;
+    badgeArchived.textContent = rawArchived.length;
 
-    countInProgress.textContent = inProgressList.length;
-    badgeInProgress.textContent = inProgressList.length;
+    // 过滤逻辑
+    const filterFn = (task) => {
+      // 1. 搜索关键词过滤 (匹配 Identifier、Title、ProjectName、Assignee)
+      if (filterState.search) {
+        const q = filterState.search.toLowerCase();
+        const ident = (task.identifier || '').toLowerCase();
+        const title = (task.title || '').toLowerCase();
+        const proj = (task.projectName || '').toLowerCase();
+        const assignee = (task.assignee || '').toLowerCase();
+        if (!ident.includes(q) && !title.includes(q) && !proj.includes(q) && !assignee.includes(q)) {
+          return false;
+        }
+      }
 
-    countCompleted.textContent = completedList.length;
-    badgeCompleted.textContent = completedList.length;
+      // 2. 类型过滤
+      if (filterState.type !== 'all') {
+        const tType = (task.type || '').toLowerCase();
+        if (filterState.type === 'bug' && !tType.includes('bug') && !tType.includes('defect') && !tType.includes('缺陷')) return false;
+        if (filterState.type === 'story' && !tType.includes('story') && !tType.includes('feature') && !tType.includes('需求')) return false;
+        if (filterState.type === 'task' && !tType.includes('task') && !tType.includes('任务')) return false;
+      }
 
-    countArchived.textContent = archivedList.length;
-    badgeArchived.textContent = archivedList.length;
+      // 3. 优先级过滤
+      if (filterState.priority !== 'all') {
+        const p = (task.priority || '').toLowerCase();
+        if (filterState.priority === 'high' && !p.includes('高') && !p.includes('紧') && !p.includes('high') && !p.includes('urgent')) return false;
+        if (filterState.priority === 'normal' && (p.includes('高') || p.includes('紧') || p.includes('high') || p.includes('urgent'))) return false;
+      }
+
+      return true;
+    };
+
+    const pendingList = rawPending.filter(filterFn);
+    const inProgressList = rawInProgress.filter(filterFn);
+    const completedList = rawCompleted.filter(filterFn);
+    const archivedList = rawArchived.filter(filterFn);
+
+    const totalFiltered = pendingList.length + inProgressList.length + completedList.length + archivedList.length;
+    const totalAll = rawPending.length + rawInProgress.length + rawCompleted.length + rawArchived.length;
+
+    if (filterMatchCount) {
+      if (filterState.search || filterState.type !== 'all' || filterState.priority !== 'all') {
+        filterMatchCount.textContent = `匹配 ${totalFiltered} / ${totalAll} 项`;
+        filterMatchCount.style.color = 'var(--primary)';
+      } else {
+        filterMatchCount.textContent = `共 ${totalAll} 项`;
+        filterMatchCount.style.color = 'var(--text-sub)';
+      }
+    }
 
     // 渲染各列
     renderColumn(listPending, pendingList, 'pending');
@@ -147,7 +243,7 @@
         completed: '暂无待部署任务',
         archived: '暂无已归档任务',
       };
-      container.innerHTML = `<div class="empty-state">${emptyTextMap[status] || '暂无任务'}</div>`;
+      container.innerHTML = `<div class="empty-state">${escapeHtml(emptyTextMap[status] || '暂无任务')}</div>`;
       return;
     }
 
@@ -168,53 +264,63 @@
         minute: '2-digit'
       });
 
+      const safeId = escapeHtml(task.identifier);
+      const safeJsId = task.identifier.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      const safePingcodeUrl = task.pingcodeUrl && /^https?:\/\//i.test(task.pingcodeUrl) ? task.pingcodeUrl : '';
+
       // 动作按钮按状态定制 (支持推进与回滚)
       let flowBtnHtml = '';
       if (status === 'pending') {
-        flowBtnHtml = `<button class="action-btn btn-flow" onclick="window.app.transitionTask('${task.identifier}', 'in_progress')">🚀 开始开发</button>`;
+        flowBtnHtml = `<button class="action-btn btn-flow" onclick="window.app.transitionTask('${safeJsId}', 'in_progress')">🚀 开始开发</button>`;
       } else if (status === 'in_progress') {
         flowBtnHtml = `
-          <button class="action-btn btn-rollback" title="退回待开发" onclick="window.app.rollbackTask('${task.identifier}')">↩️ 退回待办</button>
-          <button class="action-btn btn-flow" onclick="window.app.transitionTask('${task.identifier}', 'completed')">✅ 交付待部署</button>
+          <button class="action-btn btn-rollback" title="退回待开发" onclick="window.app.rollbackTask('${safeJsId}')">↩️ 退回待办</button>
+          <button class="action-btn btn-flow" onclick="window.app.transitionTask('${safeJsId}', 'completed')">✅ 交付待部署</button>
         `;
       } else if (status === 'completed') {
         flowBtnHtml = `
-          <button class="action-btn btn-rollback" title="重开并退回开发中" onclick="window.app.rollbackTask('${task.identifier}')">↩️ 退回开发</button>
-          <button class="action-btn btn-flow" onclick="window.app.transitionTask('${task.identifier}', 'archived')">📦 归档</button>
+          <button class="action-btn btn-rollback" title="重开并退回开发中" onclick="window.app.rollbackTask('${safeJsId}')">↩️ 退回开发</button>
+          <button class="action-btn btn-flow" onclick="window.app.transitionTask('${safeJsId}', 'archived')">📦 归档</button>
         `;
       } else if (status === 'archived') {
         flowBtnHtml = `
-          <button class="action-btn btn-rollback" title="从归档中恢复到待部署" onclick="window.app.rollbackTask('${task.identifier}')">↩️ 恢复待部署</button>
+          <button class="action-btn btn-rollback" title="从归档中恢复到待部署" onclick="window.app.rollbackTask('${safeJsId}')">↩️ 恢复待部署</button>
         `;
       }
 
-      // 组装卡片 DOM
+      // 组装卡片 DOM (全部动态字段经转义防御 XSS，包含 Git 分支与 Commit 快捷按钮)
       card.innerHTML = `
         <div class="card-top">
           <div class="badge-group">
-            <span class="tag-type ${typeClass}">${typeLabel}</span>
-            <span class="tag-priority">${task.priority}</span>
+            <span class="tag-type ${escapeHtml(typeClass)}">${escapeHtml(typeLabel)}</span>
+            <span class="tag-priority">${escapeHtml(task.priority)}</span>
           </div>
-          <span class="card-identifier">${task.identifier}</span>
+          <span class="card-identifier">${safeId}</span>
         </div>
         <div class="card-title">${escapeHtml(task.title)}</div>
         <div class="card-info">
-          <span>📁 ${task.projectName}</span>
-          <span>🕒 ${timeStr}</span>
+          <span>📁 ${escapeHtml(task.projectName)}</span>
+          <span>🕒 ${escapeHtml(timeStr)}</span>
         </div>
         <div class="card-actions">
-          <button class="action-btn btn-vscode" title="在 VSCode 中高亮打开" onclick="window.app.openInVsCode('${task.identifier}')">
+          <button class="action-btn btn-vscode" title="在 VSCode 中高亮打开" onclick="window.app.openInVsCode('${safeJsId}')">
             🚀 VSCode
           </button>
-          ${task.pingcodeUrl ? `
-          <a class="action-btn" href="${task.pingcodeUrl}" target="_blank" title="跳转 PingCode Web 端">
+          ${safePingcodeUrl ? `
+          <a class="action-btn" href="${escapeHtml(safePingcodeUrl)}" target="_blank" rel="noopener noreferrer" title="跳转 PingCode Web 端">
             🌐 PingCode
           </a>` : ''}
-          <button class="action-btn" title="在系统资源管理器中打开定位" onclick="window.app.openInExplorer('${task.identifier}')">
+          <button class="action-btn" title="在系统资源管理器中打开定位" onclick="window.app.openInExplorer('${safeJsId}')">
             📁 文件
           </button>
-          <button class="action-btn" title="复制用于 Qoder/Copilot 的结构化 Prompt" onclick="window.app.copyTaskPrompt('${task.identifier}')">
-            📋 复制 Prompt
+          <button class="action-btn" title="复制 Git 切分支命令 (如 git checkout -b fix/...)" onclick="window.app.copyGitBranch('${safeJsId}')">
+            🌿 分支
+          </button>
+          <button class="action-btn" title="复制 Conventional Commit 提交命令" onclick="window.app.copyGitCommit('${safeJsId}')">
+            💬 Commit
+          </button>
+          <button class="action-btn" title="复制用于 Qoder/Copilot 的结构化 Prompt" onclick="window.app.copyTaskPrompt('${safeJsId}')">
+            📋 Prompt
           </button>
           ${flowBtnHtml}
         </div>
@@ -223,12 +329,36 @@
     });
   }
 
+  // 剪贴板复制降级方案
+
+
+  async function copyToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (e) {
+        // 降级使用 textarea
+      }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const success = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return success;
+  }
+
   // --- 全局暴露的动作方法 ---
   window.app = {
     // 状态流转
     async transitionTask(identifier, targetStatus) {
       try {
-        const res = await fetch(`${API_BASE}/tasks/${identifier}/transition`, {
+        const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(identifier)}/transition`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ targetStatus, syncToPingCode: true }),
@@ -254,7 +384,7 @@
     // 状态回滚/退回
     async rollbackTask(identifier) {
       try {
-        const res = await fetch(`${API_BASE}/tasks/${identifier}/rollback`, {
+        const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(identifier)}/rollback`, {
           method: 'POST',
         });
         const data = await res.json();
@@ -264,7 +394,7 @@
             completed: '已交付待部署',
             archived: '已归档',
             pending: '待开发'
-          }[data.task.status] || data.task.status;
+          }[data.task?.status] || data.task?.status || '';
           showToast(`已成功将 [${identifier}] 退回至【${statusZh}】`, 'info');
           await loadTasks();
         } else {
@@ -278,7 +408,7 @@
     // 在 VSCode 中打开
     async openInVsCode(identifier) {
       try {
-        const res = await fetch(`${API_BASE}/tasks/${identifier}/open-vscode`, { method: 'POST' });
+        const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(identifier)}/open-vscode`, { method: 'POST' });
         const data = await res.json();
         if (data.success) {
           showToast(`正在 VSCode 中打开 ${identifier}...`, 'info');
@@ -293,10 +423,10 @@
       }
     },
 
-    // 在 Windows 资源管理器中打开
+    // 在系统资源管理器中打开
     async openInExplorer(identifier) {
       try {
-        const res = await fetch(`${API_BASE}/tasks/${identifier}/open-dir`, { method: 'POST' });
+        const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(identifier)}/open-dir`, { method: 'POST' });
         const data = await res.json();
         if (data.success) {
           showToast(`已在系统资源管理器中定位 ${identifier}`, 'info');
@@ -308,13 +438,45 @@
       }
     },
 
+    // 复制 Git 分支命令 (例如 git checkout -b fix/DEV-101-xxx)
+    async copyGitBranch(identifier) {
+      try {
+        const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(identifier)}/git-info`);
+        const data = await res.json();
+        if (data.success && data.gitInfo) {
+          await copyToClipboard(data.gitInfo.checkoutCommand);
+          showToast(`已复制切分支命令: ${data.gitInfo.checkoutCommand}`, 'success');
+        } else {
+          showToast(`获取 Git 分支信息失败: ${data.error}`, 'error');
+        }
+      } catch (err) {
+        showToast('复制分支命令异常: ' + err.message, 'error');
+      }
+    },
+
+    // 复制 Conventional Commit 提交命令
+    async copyGitCommit(identifier) {
+      try {
+        const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(identifier)}/git-info`);
+        const data = await res.json();
+        if (data.success && data.gitInfo) {
+          await copyToClipboard(data.gitInfo.commitCommand);
+          showToast(`已复制提交命令: ${data.gitInfo.commitCommand}`, 'success');
+        } else {
+          showToast(`获取 Commit 信息失败: ${data.error}`, 'error');
+        }
+      } catch (err) {
+        showToast('复制提交命令异常: ' + err.message, 'error');
+      }
+    },
+
     // 复制 AI Prompt
     async copyTaskPrompt(identifier) {
       try {
-        const res = await fetch(`${API_BASE}/tasks/${identifier}/prompt`);
+        const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(identifier)}/prompt`);
         const data = await res.json();
         if (data.success && data.prompt) {
-          await navigator.clipboard.writeText(data.prompt);
+          await copyToClipboard(data.prompt);
           showToast(`已复制 [${identifier}] 的 AI 提示词，可直接粘贴给 Qoder / Copilot！`, 'success');
         } else {
           showToast(`获取提示词失败: ${data.error}`, 'error');
@@ -324,6 +486,7 @@
       }
     }
   };
+
 
   // --- 事件绑定 ---
   function bindEvents() {
@@ -342,6 +505,8 @@
           } else {
             showToast(`同步提示: ${r.error || '未知错误'}`, 'error');
           }
+        } else {
+          showToast(`同步失败: ${data.error || '网络错误'}`, 'error');
         }
       } catch (err) {
         showToast('同步网络异常: ' + err.message, 'error');
@@ -374,7 +539,7 @@
     btnCopyReleaseMd.addEventListener('click', async () => {
       const content = relMarkdownContent.value;
       if (content) {
-        await navigator.clipboard.writeText(content);
+        await copyToClipboard(content);
         showToast('Release Notes 已复制到剪贴板！', 'success');
       }
     });
@@ -407,6 +572,7 @@
     // 保存设置
     btnSaveSettings.addEventListener('click', async () => {
       const payload = getSettingsPayload();
+      btnSaveSettings.disabled = true;
       try {
         const res = await fetch(`${API_BASE}/config`, {
           method: 'POST',
@@ -424,25 +590,24 @@
         }
       } catch (err) {
         showToast('保存配置异常: ' + err.message, 'error');
+      } finally {
+        btnSaveSettings.disabled = false;
       }
     });
 
-    // 测试连接
+    // 测试连接 (直接传递当前表单数据进行验证，不破坏性覆盖已保存配置)
     btnTestConn.addEventListener('click', async () => {
       btnTestConn.disabled = true;
       btnTestConn.textContent = '测试中...';
       testResultBox.style.display = 'none';
 
       try {
-        // 先临时保存表单配置以便测试
         const payload = getSettingsPayload();
-        await fetch(`${API_BASE}/config`, {
+        const res = await fetch(`${API_BASE}/config/test`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-
-        const res = await fetch(`${API_BASE}/config/test`, { method: 'POST' });
         const data = await res.json();
 
         testResultBox.style.display = 'block';
@@ -462,7 +627,70 @@
         btnTestConn.textContent = '测试连接';
       }
     });
+
+    // 实时搜索框输入监听
+    if (inputSearch) {
+      inputSearch.addEventListener('input', (e) => {
+        filterState.search = e.target.value.trim();
+        if (btnClearSearch) {
+          btnClearSearch.style.display = filterState.search ? 'block' : 'none';
+        }
+        renderFilteredKanban();
+      });
+
+      if (btnClearSearch) {
+        btnClearSearch.addEventListener('click', () => {
+          inputSearch.value = '';
+          filterState.search = '';
+          btnClearSearch.style.display = 'none';
+          renderFilteredKanban();
+          inputSearch.focus();
+        });
+      }
+    }
+
+    // Pill 标签多维筛选
+    document.querySelectorAll('.filter-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const filterType = btn.getAttribute('data-filter');
+        const filterValue = btn.getAttribute('data-value');
+
+        // 同一组 pill 切换 active
+        document.querySelectorAll(`.filter-pill[data-filter="${filterType}"]`).forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+
+        filterState[filterType] = filterValue;
+        renderFilteredKanban();
+      });
+    });
+
+    // 快捷键 / 聚焦搜索
+    document.addEventListener('keydown', (e) => {
+      if (e.key === '/' && document.activeElement !== inputSearch && !['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        inputSearch?.focus();
+        inputSearch?.select();
+      }
+    });
+
+    // ESC 键关闭所有模态框并清空搜索
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        modalSettings.classList.remove('active');
+        modalRelease.classList.remove('active');
+      }
+    });
+
+    // 点击模态框背景遮罩关闭
+    [modalSettings, modalRelease].forEach(modal => {
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) {
+          modal.classList.remove('active');
+        }
+      });
+    });
   }
+
 
   // 加载 Release Notes 草案
   async function loadReleaseDraft() {
@@ -472,6 +700,8 @@
       const data = await res.json();
       if (data.success) {
         relMarkdownContent.value = data.draft.markdownContent;
+      } else {
+        relMarkdownContent.value = '加载草案失败: ' + data.error;
       }
     } catch (err) {
       relMarkdownContent.value = '加载草案失败: ' + err.message;
@@ -489,6 +719,8 @@
     document.getElementById('cfgPollInterval').value = config.pollIntervalMinutes ?? 10;
     document.getElementById('cfgAutoTransition').checked = !!config.workflow?.autoStatusTransition;
     document.getElementById('cfgMockMode').checked = !!config.mockMode;
+    document.getElementById('cfgEnableWatcher').checked = config.workflow?.enableFileWatcher !== false;
+    document.getElementById('cfgDownloadAssets').checked = config.workflow?.downloadAssets !== false;
   }
 
   // 获取设置表单 Payload
@@ -508,11 +740,14 @@
       workflow: {
         completedTargetStatus: document.getElementById('cfgCompletedStatus').value.trim() || '待部署',
         autoStatusTransition: document.getElementById('cfgAutoTransition').checked,
+        enableFileWatcher: document.getElementById('cfgEnableWatcher').checked,
+        downloadAssets: document.getElementById('cfgDownloadAssets').checked,
       },
       pollIntervalMinutes: parseInt(document.getElementById('cfgPollInterval').value, 10) || 0,
       mockMode: document.getElementById('cfgMockMode').checked,
     };
   }
+
 
   // Toast 提示
   function showToast(msg, type = 'info') {
@@ -531,9 +766,15 @@
 
   function escapeHtml(str) {
     if (!str) return '';
-    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
   }
 
   // 启动初始化
   document.addEventListener('DOMContentLoaded', init);
 })();
+

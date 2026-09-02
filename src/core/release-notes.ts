@@ -20,15 +20,24 @@ export class ReleaseNotesGenerator {
     const tasks: ReleaseNoteItem[] = [];
 
     for (const t of completedTasks) {
+      let dateStr = new Date().toISOString().split('T')[0];
+      if (t.updatedAt && !isNaN(Number(t.updatedAt))) {
+        try {
+          dateStr = new Date(Number(t.updatedAt)).toISOString().split('T')[0];
+        } catch {
+          // 降级使用当前时间
+        }
+      }
+
       const item: ReleaseNoteItem = {
         identifier: t.identifier,
         title: t.title,
-        type: t.type,
+        type: t.type || 'task',
         pingcodeUrl: t.pingcodeUrl,
-        completedAt: new Date(t.updatedAt).toISOString().split('T')[0],
+        completedAt: dateStr,
       };
 
-      const lowerType = t.type.toLowerCase();
+      const lowerType = (t.type || 'task').toLowerCase();
       if (lowerType === 'bug') {
         bugfixes.push(item);
       } else if (lowerType === 'story' || lowerType === 'feature' || lowerType === 'epic') {
@@ -42,11 +51,16 @@ export class ReleaseNotesGenerator {
     let md = `# 🚀 Release Notes - ${version} (${dateStr})\n\n`;
     md += `本次发版共交付 **${completedTasks.length}** 项任务（包含 ${features.length} 个功能需求、${bugfixes.length} 个缺陷修复、${tasks.length} 个常规任务）。\n\n`;
 
+    const formatItemLink = (item: ReleaseNoteItem) => {
+      const isSafeUrl = item.pingcodeUrl && /^https?:\/\//i.test(item.pingcodeUrl);
+      const safeTitle = item.title.replace(/[\[\]]/g, '');
+      return isSafeUrl ? ` ([${item.identifier}](${item.pingcodeUrl}))` : ` [${item.identifier}]`;
+    };
+
     if (features.length > 0) {
       md += `## ✨ 新增功能与需求 (Features)\n\n`;
       features.forEach(f => {
-        const link = f.pingcodeUrl ? ` ([${f.identifier}](${f.pingcodeUrl}))` : ` [${f.identifier}]`;
-        md += `- ${f.title}${link}\n`;
+        md += `- ${f.title}${formatItemLink(f)}\n`;
       });
       md += `\n`;
     }
@@ -54,8 +68,7 @@ export class ReleaseNotesGenerator {
     if (bugfixes.length > 0) {
       md += `## 🐛 缺陷修复 (Bug Fixes)\n\n`;
       bugfixes.forEach(b => {
-        const link = b.pingcodeUrl ? ` ([${b.identifier}](${b.pingcodeUrl}))` : ` [${b.identifier}]`;
-        md += `- ${b.title}${link}\n`;
+        md += `- ${b.title}${formatItemLink(b)}\n`;
       });
       md += `\n`;
     }
@@ -63,8 +76,7 @@ export class ReleaseNotesGenerator {
     if (tasks.length > 0) {
       md += `## 🛠️ 技术改造与优化 (Tasks)\n\n`;
       tasks.forEach(t => {
-        const link = t.pingcodeUrl ? ` ([${t.identifier}](${t.pingcodeUrl}))` : ` [${t.identifier}]`;
-        md += `- ${t.title}${link}\n`;
+        md += `- ${t.title}${formatItemLink(t)}\n`;
       });
       md += `\n`;
     }
@@ -91,8 +103,12 @@ export class ReleaseNotesGenerator {
     const identifiers: string[] = [];
 
     for (const t of completedTasks) {
-      this.taskStore.transitionTask(t.identifier, 'archived');
-      identifiers.push(t.identifier);
+      try {
+        this.taskStore.transitionTask(t.identifier, 'archived');
+        identifiers.push(t.identifier);
+      } catch (err) {
+        console.warn(`[ReleaseNotes] 归档任务 ${t.identifier} 失败: ${(err as Error).message}`);
+      }
     }
 
     return {
@@ -101,3 +117,4 @@ export class ReleaseNotesGenerator {
     };
   }
 }
+

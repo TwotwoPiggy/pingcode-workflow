@@ -53,7 +53,8 @@ export class TaskScheduler {
     this.isSyncing = true;
     try {
       const items = await this.client.searchWorkItems();
-      const { created, skipped } = this.taskStore.saveIncomingWorkItems(items);
+      const { created, skipped } = await this.taskStore.saveIncomingWorkItems(items, this.client);
+
 
       const result = {
         success: true,
@@ -92,24 +93,31 @@ export class TaskScheduler {
   public startPolling(intervalMinutes?: number) {
     this.stopPolling();
     const config = this.configManager.getConfig();
-    const interval = intervalMinutes ?? config.pollIntervalMinutes ?? 10;
+    let interval = intervalMinutes ?? config.pollIntervalMinutes ?? 10;
 
-    if (interval <= 0) {
+    if (isNaN(interval) || interval <= 0) {
       this.status.isPolling = false;
       this.status.nextSyncTime = null;
       return;
     }
+
+    // 限制轮询间隔在 1 分钟到 1440 分钟（24小时）之间，防止整型溢出
+    interval = Math.min(Math.max(Math.round(interval), 1), 1440);
 
     this.status.intervalMinutes = interval;
     this.status.isPolling = true;
     this.updateNextSyncTime();
 
     // 立即执行首次同步
-    this.syncNow();
+    this.syncNow().catch(err => {
+      console.warn('[TaskScheduler] 首次轮询执行异常:', (err as Error).message);
+    });
 
     const intervalMs = interval * 60 * 1000;
     this.timer = setInterval(() => {
-      this.syncNow();
+      this.syncNow().catch(err => {
+        console.warn('[TaskScheduler] 定时轮询执行异常:', (err as Error).message);
+      });
     }, intervalMs);
 
     console.log(`[TaskScheduler] 后台定时轮询已启动，每 ${interval} 分钟执行一次`);
@@ -136,3 +144,4 @@ export class TaskScheduler {
     }
   }
 }
+
