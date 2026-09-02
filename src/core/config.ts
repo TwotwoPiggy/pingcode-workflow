@@ -26,7 +26,7 @@ export const DEFAULT_CONFIG: DevHubConfig = {
     autoStatusTransition: false,
     openInVsCodeOnStart: true,
   },
-  pollIntervalMinutes: 10,
+  pollIntervalMinutes: 5,
   port: 3780,
   mockMode: false,
 };
@@ -36,10 +36,30 @@ export class ConfigManager {
   private currentConfig: DevHubConfig;
 
   constructor(customConfigPath?: string) {
-    this.configPath = customConfigPath 
-      ? path.resolve(customConfigPath) 
+    // 优先从 CLI 参数解析 --config
+    const args = process.argv.slice(2);
+    const configArgIdx = args.indexOf('--config');
+    let cliConfigPath = customConfigPath;
+    if (!cliConfigPath && configArgIdx !== -1 && args[configArgIdx + 1]) {
+      cliConfigPath = args[configArgIdx + 1];
+    }
+
+    this.configPath = cliConfigPath 
+      ? path.resolve(cliConfigPath) 
       : path.resolve(process.cwd(), DEFAULT_CONFIG_FILE);
     this.currentConfig = this.loadConfig();
+
+    // 解析 --task-dir 参数覆盖
+    const taskDirIdx = args.indexOf('--task-dir');
+    if (taskDirIdx !== -1 && args[taskDirIdx + 1]) {
+      this.currentConfig.workflow.taskDir = args[taskDirIdx + 1];
+    }
+
+    // 解析 --port 参数覆盖
+    const portIdx = args.indexOf('--port');
+    if (portIdx !== -1 && args[portIdx + 1]) {
+      this.currentConfig.port = parseInt(args[portIdx + 1], 10) || this.currentConfig.port;
+    }
   }
 
   public getConfig(): DevHubConfig {

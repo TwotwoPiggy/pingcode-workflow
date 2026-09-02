@@ -11,6 +11,7 @@ import { PingCodeClient } from '../core/pingcode-api.js';
 import { TaskStore } from '../core/task-store.js';
 import { MarkdownEngine } from '../core/markdown-engine.js';
 import { ReleaseNotesGenerator } from '../core/release-notes.js';
+import { TaskWorkflowStatus } from '../core/types.js';
 
 const configManager = new ConfigManager();
 const config = configManager.getConfig();
@@ -98,6 +99,25 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             syncToPingCode: {
               type: 'boolean',
               description: '是否同步回写状态至 PingCode 平台 (默认为 true)',
+            },
+          },
+          required: ['taskId'],
+        },
+      },
+      {
+        name: 'pingcode_rollback_task',
+        description: '回滚/退回任务状态：例如从 completed 退回 in_progress，或从 in_progress 退回 pending',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            taskId: {
+              type: 'string',
+              description: '任务编号或ID (如 DEV-101)',
+            },
+            targetStatus: {
+              type: 'string',
+              enum: ['pending', 'in_progress', 'completed'],
+              description: '可选指定回退的目标状态，若不填则自动回退到上一个阶段',
             },
           },
           required: ['taskId'],
@@ -218,6 +238,33 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             {
               type: 'text',
               text: `🎉 任务 [${updated.identifier}] 已成功交付并流转为【已完成/待部署 (completed)】！${pingcodeMsg}`,
+            },
+          ],
+        };
+      }
+
+      case 'pingcode_rollback_task': {
+        const taskId = args.taskId as string;
+        const targetStatus = args.targetStatus as TaskWorkflowStatus | undefined;
+
+        const found = taskStore.findTask(taskId);
+        if (!found) throw new Error(`未找到任务: ${taskId}`);
+
+        const rollbackMap: Record<TaskWorkflowStatus, TaskWorkflowStatus> = {
+          in_progress: 'pending',
+          completed: 'in_progress',
+          archived: 'completed',
+          pending: 'pending',
+        };
+
+        const target = targetStatus || rollbackMap[found.task.status];
+        const updated = taskStore.transitionTask(taskId, target);
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `↩️ 任务 [${updated.identifier}] 已成功回退至【${target}】状态！`,
             },
           ],
         };

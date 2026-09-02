@@ -9,8 +9,22 @@
     "pingcode-devhub": "./dist/index.js",
     "pingcode-mcp": "./dist/mcp/pingcode-mcp.js"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TwotwoPiggy/pingcode-workflow.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "src/ui",
+    "AGENT_PROMPT.md",
+    "README.md"
+  ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/copy-assets.js",
+    "prepublishOnly": "npm run build && npm test",
     "start": "tsx src/index.ts",
     "dev": "tsx watch src/index.ts",
     "mcp": "tsx src/mcp/pingcode-mcp.ts",
@@ -26,7 +40,7 @@
     "kanban",
     "markdown"
   ],
-  "author": "",
+  "author": "Lemony",
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.6.1",

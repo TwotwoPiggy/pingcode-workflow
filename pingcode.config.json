@@ -28,7 +28,7 @@
     "autoStatusTransition": false,
     "openInVsCodeOnStart": true
   },
-  "pollIntervalMinutes": 10,
+  "pollIntervalMinutes": 5,
   "port": 3780,
   "mockMode": true
 }

@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "pingcode": {
+      "command": "node",
+      "args": [
+        "d:/Computers/AIDevelop/Tools/Skills/pingcode/dist/mcp/pingcode-mcp.js"
+      ],
+      "disabled": false,
+      "autoApprove": [
+        "pingcode_sync",
+        "pingcode_list_tasks",
+        "pingcode_get_task_detail",
+        "pingcode_start_task",
+        "pingcode_complete_task",
+        "pingcode_rollback_task",
+        "pingcode_generate_release_notes"
+      ]
+    }
+  }
+}

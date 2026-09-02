@@ -8,6 +8,16 @@ import { ReleaseNotesGenerator } from './core/release-notes.js';
 import { createApp } from './server/app.js';
 import open from 'open';
 
+// 支持通过 `pingcode-devhub mcp` 快速启动 MCP Server
+if (process.argv.includes('mcp')) {
+  await import('./mcp/pingcode-mcp.js');
+} else {
+  bootstrap().catch(err => {
+    console.error('❌ 启动失败:', err);
+    process.exit(1);
+  });
+}
+
 async function bootstrap() {
   console.log('\n⚡ 正在启动 PingCode DevHub (智能研发协同中枢)...');
 

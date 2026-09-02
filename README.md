@@ -29,16 +29,96 @@
 
 ---
 
-## 🚀 极速启动 (Quick Start)
+## 📦 NPM 安装与极速运行 (NPM Installation & NPX)
 
-### 1. 启动 Web 控制台
+本项目已支持作为标准 NPM 软件包分发与运行：
+
+### 方式 1: `npx` 免安装极速运行 (推荐，无需预装)
+在任意项目目录或终端直接执行，即刻拉起 Web 看板与后台同步：
 ```bash
-# 双击 start-hub.bat 或在终端运行：
-npm start
+npx pingcode-devhub
 ```
-服务启动后会自动打开浏览器访问：**`http://localhost:3780`**。
 
-> 💡 **提示**：默认已开启 `mockMode: true`，开箱即带有示例 Bug 与需求任务，无需配置即可完整体验看板交互与流转！
+### 方式 2: 全局安装为系统 CLI 命令 (支持指定安装路径)
+```bash
+# 默认全局安装
+npm install -g pingcode-devhub
+
+# 或者指定安装到自定义目录 (例如 D:/my-tools)
+npm install -g pingcode-devhub --prefix "D:/my-tools"
+```
+
+### 方式 3: 项目本地依赖安装
+```bash
+npm install -D pingcode-devhub
+```
+在项目的 `package.json` 中添加快速启动脚本：
+```json
+"scripts": {
+  "pingcode": "pingcode-devhub"
+}
+```
+
+---
+
+## 📂 自定义指定任务存放路径 (Task Directory)
+
+您可以自由指定 PingCode 任务 Markdown 文件保存在哪个本地工作区（例如当前业务工程的 `.tasks` 或统一公共路径）：
+
+### 方式 A: 启动时通过命令行参数指定 (临时指定)
+```bash
+# 启动时指定任务 Markdown 落盘路径
+npx pingcode-devhub --task-dir "D:/Projects/MyProject/.tasks"
+
+# 或同时指定自定义配置文件路径
+npx pingcode-devhub --config "D:/Projects/MyProject/pingcode.config.json"
+```
+
+### 方式 B: 在配置文件中永久指定
+编辑 [`pingcode.config.json`](./pingcode.config.json)：
+```json
+{
+  "workflow": {
+    "taskDir": "D:/Projects/MyProject/.tasks"
+  }
+}
+```
+
+### 方式 C: 在 Web 控制台「⚙️ 设置」中随时修改
+在浏览器页面右上角点击 **`⚙️ 设置`**，在任务目录输入框中填入期望的路径并保存，系统立即自动热更新切换任务池。
+
+---
+
+## 🛠️ 从源码安装与本地开发 (From Source)
+
+如果您是从 Git 仓库 Clone 源码到自定义路径并进行开发：
+
+```bash
+# 1. Clone 源码到指定目录
+git clone <仓库地址> "D:/your-custom-path/pingcode"
+cd "D:/your-custom-path/pingcode"
+
+# 2. 安装依赖
+npm install
+
+# 3. 编译构建
+npm run build
+
+# 4. 运行单测
+npm test
+
+# 5. 本地启动
+npm start
+# 或双击 Windows 启动脚本 start-hub.bat
+```
+
+---
+
+## 🚀 极速启动与体验 (Quick Start)
+
+无论是通过 `npx pingcode-devhub`、`pingcode-devhub` 还是本地 `npm start` 启动：
+- 服务均会自动在默认浏览器中打开控制台：**`http://localhost:3780`**。
+- 默认已开启 `mockMode: true`，开箱即自带预置的敏捷开发 Bug 与需求卡片，无需配置即可体验看板流转、VSCode 唤醒与发版。
 
 ---
 
@@ -135,36 +215,88 @@ sequenceDiagram
 
 ---
 
-## 🔌 与 GitHub Copilot & Qoder 原生 MCP 集成
+## 🔌 与 GitHub Copilot & Qoder 原生 MCP 集成指南
 
-DevHub 内置标准 **Model Context Protocol (MCP)** 服务，暴露了以下原生工具：
-- `pingcode_sync`: 拉取最新 PingCode 任务
-- `pingcode_list_tasks`: 查询本地任务列表
-- `pingcode_start_task`: 领取任务并转为进行中
-- `pingcode_complete_task`: 交付任务并转为待部署（可选回写 PingCode）
-- `pingcode_generate_release_notes`: 生成发版日志
+DevHub 内置了符合标准 **Model Context Protocol (MCP)** 的工具服务，让 GitHub Copilot 和 Qoder 拥有直接与本地 PingCode 任务池交互的“双手”。
 
-### 1. VSCode (GitHub Copilot / Cline / Roo Code) MCP 配置
-在 VSCode MCP 配置文件中加入：
+### 🛠️ 暴露的 MCP 工具集清单
+
+| 工具名称 | 功能描述 | 适用场景 |
+|---|---|---|
+| `pingcode_sync` | 从 PingCode 抓取最新任务并写入 `pending/` | 询问“帮我拉取最新待办任务”时自动调用 |
+| `pingcode_list_tasks` | 查询任务列表 (支持按 `pending`/`in_progress` 等筛选) | 询问“我有哪些任务”时自动调用 |
+| `pingcode_get_task_detail` | 读取任务的完整描述、背景与验收标准 | 开始编码前深入分析需求 |
+| `pingcode_start_task` | 将任务移至 `in_progress/` 并返回需求 | 触发领单开工 |
+| `pingcode_complete_task` | 将任务移至 `completed/` 并可选回写状态 | 测试通过后交付 |
+| `pingcode_rollback_task` | 将任务状态退回上一个阶段 (如退回开发) | 测试不通过或误操作回滚 |
+| `pingcode_generate_release_notes` | 聚合已完成任务生成发版日志 | 发版时自动生成 Release Notes |
+
+---
+
+### 1. VSCode (GitHub Copilot / Cline / Roo Code) 接入步骤
+
+#### 方式 A: 全网免路径配置 (推荐，基于 NPM/NPX)
+若已通过 NPM 发布或全局安装，在 `.vscode/settings.json` 中可直接写：
 ```json
 {
   "mcpServers": {
     "pingcode": {
-      "command": "node",
-      "args": ["d:/Computers/AIDevelop/Tools/Skills/pingcode/dist/mcp/pingcode-mcp.js"]
+      "command": "npx",
+      "args": ["-y", "pingcode-devhub", "mcp"]
     }
   }
 }
 ```
 
-### 2. Qoder MCP 配置
-在 Qoder 的 Settings ➔ MCP Servers 页面中添加：
-- **Name**: `pingcode`
-- **Command**: `node`
-- **Args**: `d:/Computers/AIDevelop/Tools/Skills/pingcode/dist/mcp/pingcode-mcp.js`
+#### 方式 B: 本地源码绝对路径配置
+```json
+{
+  "mcpServers": {
+    "pingcode": {
+      "command": "node",
+      "args": [
+        "d:/Computers/AIDevelop/Tools/Skills/pingcode/dist/mcp/pingcode-mcp.js"
+      ]
+    }
+  }
+}
+```
 
-> 💬 **对话触发**：在 Copilot / Qoder 对话框中直接说：
-> *“帮我完成 PingCode 分配给我的下一个缺陷并运行测试”*，AI 将全自动调用工具链闭环完成！
+#### 方式二：VSCode 全局 MCP 配置
+1. 按 `Ctrl + Shift + P` 打开命令面板；
+2. 输入并选择 `Preferences: Open User Settings (JSON)`；
+3. 将上述 `mcpServers` 对象添加到用户配置中即可对所有工程生效。
+
+---
+
+### 2. Qoder 接入步骤
+
+1. 打开 **Qoder** 编辑器；
+2. 点击左下角齿轮或按 `Ctrl + ,` 打开 **Settings** 设置面板；
+3. 在左侧导航栏找到 **Tools** 或 **MCP Servers**（Model Context Protocol）选项；
+4. 点击 **`+ Add New MCP Server`**，填入以下参数：
+   - **Server Name (名称)**: `pingcode`
+   - **Transport Type (通信类型)**: `stdio`
+   - **Command (命令)**: `node`
+   - **Arguments (参数)**: `d:/Computers/AIDevelop/Tools/Skills/pingcode/dist/mcp/pingcode-mcp.js`
+   - **Working Directory (工作目录)**: `d:/Computers/AIDevelop/Tools/Skills/pingcode`
+5. 点击 **Save** 保存。看到状态指示灯变为 🟢 **Connected (已连接)** 即表示接入成功！
+
+---
+
+### 💬 接入成功后的自然语言对话实操
+
+配置完成后，您无需再输入任何复杂命令，只需在 Copilot 或 Qoder 对话框中直接像与同事沟通一样发消息：
+
+- **自主领单开发**：
+  > 🗣️ *“帮我完成我名下优先级最高的一个 PingCode 缺陷，改完代码后运行单测”*
+  > ➔ AI 自动调用 `pingcode_list_tasks` ➔ `pingcode_start_task` ➔ 编码 ➔ 跑测试 ➔ `pingcode_complete_task`
+- **状态回退**：
+  > 🗣️ *“刚才那个任务单测失败了，帮我回滚到开发中”*
+  > ➔ AI 自动调用 `pingcode_rollback_task`
+- **发版总结**：
+  > 🗣️ *“帮我根据本期交付的任务生成一份 v1.1.0 的 Release Notes 并归档”*
+  > ➔ AI 自动调用 `pingcode_generate_release_notes`
 
 ---
 

@@ -168,14 +168,24 @@
         minute: '2-digit'
       });
 
-      // 动作按钮按状态定制
+      // 动作按钮按状态定制 (支持推进与回滚)
       let flowBtnHtml = '';
       if (status === 'pending') {
         flowBtnHtml = `<button class="action-btn btn-flow" onclick="window.app.transitionTask('${task.identifier}', 'in_progress')">🚀 开始开发</button>`;
       } else if (status === 'in_progress') {
-        flowBtnHtml = `<button class="action-btn btn-flow" onclick="window.app.transitionTask('${task.identifier}', 'completed')">✅ 交付待部署</button>`;
+        flowBtnHtml = `
+          <button class="action-btn btn-rollback" title="退回待开发" onclick="window.app.rollbackTask('${task.identifier}')">↩️ 退回待办</button>
+          <button class="action-btn btn-flow" onclick="window.app.transitionTask('${task.identifier}', 'completed')">✅ 交付待部署</button>
+        `;
       } else if (status === 'completed') {
-        flowBtnHtml = `<button class="action-btn btn-flow" onclick="window.app.transitionTask('${task.identifier}', 'archived')">📦 归档</button>`;
+        flowBtnHtml = `
+          <button class="action-btn btn-rollback" title="重开并退回开发中" onclick="window.app.rollbackTask('${task.identifier}')">↩️ 退回开发</button>
+          <button class="action-btn btn-flow" onclick="window.app.transitionTask('${task.identifier}', 'archived')">📦 归档</button>
+        `;
+      } else if (status === 'archived') {
+        flowBtnHtml = `
+          <button class="action-btn btn-rollback" title="从归档中恢复到待部署" onclick="window.app.rollbackTask('${task.identifier}')">↩️ 恢复待部署</button>
+        `;
       }
 
       // 组装卡片 DOM
@@ -238,6 +248,30 @@
         }
       } catch (err) {
         showToast('请求异常: ' + err.message, 'error');
+      }
+    },
+
+    // 状态回滚/退回
+    async rollbackTask(identifier) {
+      try {
+        const res = await fetch(`${API_BASE}/tasks/${identifier}/rollback`, {
+          method: 'POST',
+        });
+        const data = await res.json();
+        if (data.success) {
+          const statusZh = {
+            in_progress: '开发中',
+            completed: '已交付待部署',
+            archived: '已归档',
+            pending: '待开发'
+          }[data.task.status] || data.task.status;
+          showToast(`已成功将 [${identifier}] 退回至【${statusZh}】`, 'info');
+          await loadTasks();
+        } else {
+          showToast(`回滚失败: ${data.error}`, 'error');
+        }
+      } catch (err) {
+        showToast('回滚请求异常: ' + err.message, 'error');
       }
     },
 

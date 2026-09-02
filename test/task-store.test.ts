@@ -95,5 +95,18 @@ describe('TaskStore 状态机与生命周期测试', () => {
     const t3 = store.transitionTask('TASK-101', 'archived');
     expect(t3.status).toBe('archived');
     expect(fs.existsSync(path.join(process.cwd(), testTaskDir, 'archived', 'TASK-101.md'))).toBe(true);
+
+    // 4. 逆向回滚测试 (archived -> completed -> in_progress -> pending)
+    const r1 = store.transitionTask('TASK-101', 'completed');
+    expect(r1.status).toBe('completed');
+    expect(fs.existsSync(path.join(process.cwd(), testTaskDir, 'completed', 'TASK-101.md'))).toBe(true);
+
+    const r2 = store.transitionTask('TASK-101', 'in_progress');
+    expect(r2.status).toBe('in_progress');
+    expect(fs.existsSync(path.join(process.cwd(), testTaskDir, 'in_progress', 'TASK-101.md'))).toBe(true);
+
+    const r3 = store.transitionTask('TASK-101', 'pending');
+    expect(r3.status).toBe('pending');
+    expect(fs.existsSync(path.join(process.cwd(), testTaskDir, 'pending', 'TASK-101.md'))).toBe(true);
   });
 });

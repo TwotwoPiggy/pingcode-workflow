@@ -82,6 +82,34 @@ export function createApiRouter(
     }
   });
 
+  // 3.1 状态回滚 (快捷退回上一个阶段)
+  router.post('/tasks/:id/rollback', async (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const found = taskStore.findTask(id);
+      if (!found) {
+        return res.status(404).json({ success: false, error: `任务 ${id} 不存在` });
+      }
+
+      const rollbackMap: Record<TaskWorkflowStatus, TaskWorkflowStatus | null> = {
+        in_progress: 'pending',
+        completed: 'in_progress',
+        archived: 'completed',
+        pending: null,
+      };
+
+      const targetStatus = rollbackMap[found.task.status];
+      if (!targetStatus) {
+        return res.status(400).json({ success: false, error: '当前状态已处于初始待办状态，无法继续回退' });
+      }
+
+      const updated = taskStore.transitionTask(id, targetStatus);
+      res.json({ success: true, task: updated, previousStatus: found.task.status });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
   // 4. 在 VSCode 中打开
   router.post('/tasks/:id/open-vscode', (req: Request, res: Response) => {
     try {

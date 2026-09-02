@@ -403,6 +403,17 @@ body {
   color: #fff;
 }
 
+.action-btn.btn-rollback {
+  background: transparent;
+  color: var(--text-sub);
+  border-color: #3b4254;
+}
+.action-btn.btn-rollback:hover {
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.1);
+}
+
 .empty-state {
   text-align: center;
   padding: 40px 10px;
