@@ -1,5 +1,5 @@
 import TurndownService from 'turndown';
-import { PingCodeWorkItem, TaskWorkflowStatus } from './types.js';
+import { LocalizedAttachment, PingCodeWorkItem, TaskWorkflowStatus } from './types.js';
 
 export class MarkdownEngine {
   private turndown: TurndownService;
@@ -23,31 +23,74 @@ export class MarkdownEngine {
   }
 
   /**
-   * 从 HTML 中提取所有图片链接
+   * 解码 HTML 属性中常见的 & 转义实体
+   */
+  private decodeHtmlAmpEntities(str: string): string {
+    return str.replace(/&amp;/gi, '&').replace(/&#38;/g, '&').replace(/&#x26;/gi, '&');
+  }
+
+  /**
+   * 将数字（兼容秒/毫秒时间戳）或日期字符串归一化为 ISO 字符串
+   */
+  private formatIsoDate(updatedAt?: number | string): string {
+    if (!updatedAt) return new Date().toISOString();
+    if (typeof updatedAt === 'number') {
+      const ms = updatedAt > 0 && updatedAt < 1e11 ? updatedAt * 1000 : updatedAt;
+      const d = new Date(ms);
+      return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+    }
+    const d = new Date(updatedAt);
+    return isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+  }
+
+  /**
+   * 格式化字节大小为可读字符串
+   */
+  private formatFileSize(bytes?: number): string {
+    if (typeof bytes !== 'number' || isNaN(bytes) || bytes < 0) return '';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  /**
+   * 从 HTML 中提取所有图片链接（自动还原 &amp; 实体并去重）
    */
   public extractImageUrls(html?: string): string[] {
     if (!html) return [];
     const urls: string[] = [];
+    const seen = new Set<string>();
     const regex = /<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi;
     let match: RegExpExecArray | null;
     while ((match = regex.exec(html)) !== null) {
       if (match[1] && match[1].trim()) {
-        urls.push(match[1].trim());
+        const cleanUrl = this.decodeHtmlAmpEntities(match[1].trim());
+        if (!seen.has(cleanUrl)) {
+          seen.add(cleanUrl);
+          urls.push(cleanUrl);
+        }
       }
     }
     return urls;
   }
 
   /**
-   * 替换 HTML 富文本中的图片 URL 为本地相对路径
+   * 替换 HTML 富文本中的图片 URL 为本地相对路径（兼容未解码的 &amp; 实体）
    */
   public replaceHtmlImageUrls(html: string, urlMap: Map<string, string>): string {
     if (!html || urlMap.size === 0) return html;
     let modified = html;
     for (const [origUrl, localPath] of urlMap.entries()) {
-      const escapedOrig = origUrl.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-      const regex = new RegExp(`(<img\\b[^>]*\\bsrc=["'])${escapedOrig}(["'][^>]*>)`, 'gi');
-      modified = modified.replace(regex, `$1${localPath}$2`);
+      const variants = new Set<string>([
+        origUrl,
+        this.decodeHtmlAmpEntities(origUrl),
+        this.decodeHtmlAmpEntities(origUrl).replace(/&/g, '&amp;'),
+      ]);
+      for (const variant of variants) {
+        const escapedOrig = variant.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+        const regex = new RegExp(`(<img\\b[^>]*\\bsrc=["'])${escapedOrig}(["'][^>]*>)`, 'gi');
+        modified = modified.replace(regex, `$1${localPath}$2`);
+      }
     }
     return modified;
   }
@@ -73,17 +116,40 @@ export class MarkdownEngine {
   }
 
   /**
+   * 渲染独立附件与截图 Markdown 段落
+   */
+  private renderAttachmentsSection(attachments?: LocalizedAttachment[]): string {
+    if (!attachments || attachments.length === 0) return '';
+
+    const lines = attachments.map(att => {
+      const safeName = (att.name || 'attachment').replace(/[\[\]\r\n]/g, '_');
+      const sizeText = this.formatFileSize(att.size);
+      const sizeSuffix = sizeText ? ` (${sizeText})` : '';
+
+      if (att.skippedReason || !att.relativePath) {
+        return `- 📦 **${safeName}**${sizeSuffix} — *${att.skippedReason || '未能下载到本地'}*`;
+      }
+      if (att.isImage) {
+        return `### 🖼️ ${safeName}${sizeSuffix}\n\n![${safeName}](${att.relativePath})`;
+      }
+      return `- 📄 [${safeName}${sizeSuffix}](${att.relativePath})`;
+    });
+
+    return `\n---\n\n## 📎 任务附件与截图\n\n${lines.join('\n\n')}\n`;
+  }
+
+  /**
    * 将 PingCode WorkItem 转换为结构化的本地 Markdown 文件内容
    */
   public generateTaskMarkdown(
     item: PingCodeWorkItem,
     workflowStatus: TaskWorkflowStatus = 'pending',
-    urlMap?: Map<string, string>
+    urlMap?: Map<string, string>,
+    attachments?: LocalizedAttachment[],
+    options?: { attachmentsSynced?: boolean }
   ): string {
     const descMarkdown = this.htmlToMarkdown(item.description, urlMap);
-    const dateStr = item.updated_at
-      ? (typeof item.updated_at === 'number' ? new Date(item.updated_at).toISOString() : new Date(item.updated_at).toISOString())
-      : new Date().toISOString();
+    const dateStr = this.formatIsoDate(item.updated_at);
 
     const typeZhMap: Record<string, string> = {
       bug: '缺陷修复 (Bugfix)',
@@ -96,8 +162,9 @@ export class MarkdownEngine {
     const typeLabel = typeZhMap[itemType] || item.type || '任务';
 
     const sanitizeFm = (str: string = '') =>
-
       String(str).replace(/[\r\n]+/g, ' ').replace(/"/g, '\\"').replace(/---/g, '- - -');
+
+    const extraFmLine = options?.attachmentsSynced ? `\nattachments_synced: "true"` : '';
 
     const frontmatter = `---
 id: "${sanitizeFm(item.id)}"
@@ -111,9 +178,10 @@ assignee: "${sanitizeFm(item.assignee?.display_name || item.assignee?.name || '�
 project_name: "${sanitizeFm(item.project?.name || '默认项目')}"
 project_id: "${sanitizeFm(item.project?.id || '')}"
 pingcode_url: "${sanitizeFm(item.html_url || '')}"
-updated_at: "${dateStr}"
+updated_at: "${dateStr}"${extraFmLine}
 ---`;
 
+    const attachmentsSection = this.renderAttachmentsSection(attachments);
 
     const body = `# [${item.identifier}] ${item.title}
 
@@ -136,7 +204,7 @@ updated_at: "${dateStr}"
 ## 📋 任务描述与背景
 
 ${descMarkdown}
-
+${attachmentsSection}
 ---
 
 ## 🎯 验收与验证清单 (Checklist)
@@ -153,9 +221,16 @@ ${descMarkdown}
 
   /**
    * 生成一键粘贴给 AI (Copilot/Qoder) 的精简 Prompt
+   * @param isMarkdown 若为 true，说明 description 已是本地落盘的 Markdown 文件内容，跳过 HTML 转 Markdown 避免破坏本地图片路径
    */
-  public generateCopyablePrompt(item: PingCodeWorkItem): string {
-    const desc = this.htmlToMarkdown(item.description);
+  public generateCopyablePrompt(item: PingCodeWorkItem, isMarkdown: boolean = false): string {
+    let desc: string;
+    if (isMarkdown && item.description) {
+      desc = item.description.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, '').trim();
+    } else {
+      desc = this.htmlToMarkdown(item.description);
+    }
+
     return `你是一名专业的系统开发工程师。请协助我完成以下 PingCode 任务并完成验证：
 
 【任务编号】: ${item.identifier}

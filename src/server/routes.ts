@@ -194,7 +194,7 @@ export function createApiRouter(
         description: content,
       };
 
-      const prompt = markdownEngine.generateCopyablePrompt(item);
+      const prompt = markdownEngine.generateCopyablePrompt(item, true);
       res.json({ success: true, prompt });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
@@ -217,7 +217,85 @@ export function createApiRouter(
     }
   });
 
-  // 7. 配置管理
+  // 7.1 授权码模式 - 获取验证码图片
+  router.get('/auth/captcha', async (req: Request, res: Response) => {
+    try {
+      const config = configManager.getConfig();
+      const { teamDomain, baseUrl } = config.api;
+      let loginBaseUrl: string;
+      if (teamDomain && teamDomain.trim()) {
+        const domain = teamDomain.trim().replace(/^https?:\/\//, '').replace(/\.pingcode\.com.*$/, '');
+        loginBaseUrl = `https://${domain}.pingcode.com`;
+      } else if (!baseUrl.includes('open.pingcode.com')) {
+        loginBaseUrl = baseUrl;
+      } else {
+        loginBaseUrl = 'https://www.pingcode.com';
+      }
+      const captchaUrl = new URL('/api/typhon/passport/captcha?t=' + Date.now(), loginBaseUrl);
+      // 代理获取验证码图片
+      const resp = await fetch(captchaUrl.toString(), {
+        headers: {
+          'Accept': 'image/svg+xml,image/*;q=0.8,*/*;q=0.5',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        },
+      });
+      const contentType = resp.headers.get('content-type') || 'image/svg+xml';
+      const setCookie = resp.headers.get('set-cookie') || '';
+      const body = await resp.text();
+      // 将 cookie 通过 header 传回，前端在登录时带回
+      res.setHeader('Content-Type', contentType);
+      if (setCookie) {
+        res.setHeader('X-Captcha-Cookie', setCookie);
+      }
+      res.send(body);
+    } catch (err) {
+      res.status(500).json({ success: false, message: `获取验证码失败: ${(err as Error).message}` });
+    }
+  });
+
+  // 7.2 授权码模式 - 登录
+  router.post('/auth/login', async (req: Request, res: Response) => {
+    try {
+      const loginConfig = req.body && Object.keys(req.body).length > 0 ? req.body : undefined;
+      // 如果密码保持掩码，则用原配置的密码
+      if (loginConfig?.api?.password && loginConfig.api.password.includes('****')) {
+        const current = configManager.getConfig();
+        loginConfig.api.password = current.api.password;
+      }
+      // 从请求中提取验证码和验证码 cookie
+      const captchaCode = req.body?.captchaCode as string | undefined;
+      const captchaCookie = req.body?.captchaCookie as string | undefined;
+      const result = await client.loginWithAuthCode({
+        ...loginConfig,
+        captchaCode,
+        captchaCookie,
+      });
+
+      // 如果登录成功，将缓存的 token 持久化到配置文件
+      if (result.success) {
+        const cached = client.getCachedTokens();
+        const current = configManager.getConfig();
+        configManager.saveConfig({
+          api: {
+            ...current.api,
+            authMode: loginConfig?.api?.authMode || current.api.authMode,
+            username: loginConfig?.api?.username || current.api.username,
+            password: loginConfig?.api?.password || current.api.password,
+            teamDomain: loginConfig?.api?.teamDomain || current.api.teamDomain,
+            accessToken: cached.accessToken || '',
+            refreshToken: cached.refreshToken || '',
+            tokenExpiresAt: cached.tokenExpiresAt || 0,
+          },
+        });
+      }
+
+      res.json(result);
+    } catch (err) {
+      res.json({ success: false, message: (err as Error).message });
+    }
+  });
+
+  // 7.2 配置管理
 
   router.get('/config', (req: Request, res: Response) => {
     const conf = configManager.getConfig();
@@ -227,6 +305,9 @@ export function createApiRouter(
       api: {
         ...conf.api,
         clientSecret: conf.api.clientSecret ? `${conf.api.clientSecret.substring(0, 4)}****` : '',
+        password: conf.api.password ? `${conf.api.password.substring(0, 2)}****` : '',
+        accessToken: conf.api.accessToken ? `${conf.api.accessToken.substring(0, 6)}****` : '',
+        refreshToken: conf.api.refreshToken ? `${conf.api.refreshToken.substring(0, 6)}****` : '',
       },
     };
     res.json({ success: true, config: masked });
@@ -240,14 +321,46 @@ export function createApiRouter(
       if (newConfig.api?.clientSecret && newConfig.api.clientSecret.includes('****')) {
         newConfig.api.clientSecret = current.api.clientSecret;
       }
+      // 如果前端没有修改 password (保持了掩码)，则保留原来的 password
+      if (newConfig.api?.password && newConfig.api.password.includes('****')) {
+        newConfig.api.password = current.api.password;
+      }
+      // 保留原有的 token 缓存信息
+      if (newConfig.api && !newConfig.api.accessToken && current.api.accessToken) {
+        newConfig.api.accessToken = current.api.accessToken;
+      }
+      if (newConfig.api && !newConfig.api.refreshToken && current.api.refreshToken) {
+        newConfig.api.refreshToken = current.api.refreshToken;
+      }
+      if (newConfig.api && !newConfig.api.tokenExpiresAt && current.api.tokenExpiresAt) {
+        newConfig.api.tokenExpiresAt = current.api.tokenExpiresAt;
+      }
 
       const saved = configManager.saveConfig(newConfig);
       client.updateConfig(saved);
       if (newConfig.workflow?.taskDir) {
-        taskStore.updateBaseDir(newConfig.workflow.taskDir);
+        taskStore.updateBaseDir(
+          newConfig.workflow.taskDir,
+          saved.workflow?.downloadAssets,
+          saved.port,
+          saved.workflow?.maxAttachmentSizeMB
+        );
         if (fileWatcher) {
           fileWatcher.updateBaseDir(newConfig.workflow.taskDir);
         }
+      }
+      // 即使没有修改 taskDir，也要更新 downloadAssets、port 和 maxAttachmentSizeMB
+      if (
+        saved.workflow?.downloadAssets !== undefined ||
+        saved.port !== undefined ||
+        saved.workflow?.maxAttachmentSizeMB !== undefined
+      ) {
+        taskStore.updateBaseDir(
+          saved.workflow?.taskDir || './.tasks',
+          saved.workflow?.downloadAssets,
+          saved.port,
+          saved.workflow?.maxAttachmentSizeMB
+        );
       }
       if (saved.workflow?.enableFileWatcher !== undefined && fileWatcher) {
         if (saved.workflow.enableFileWatcher) {
@@ -277,6 +390,16 @@ export function createApiRouter(
           api: {
             ...testPayload.api,
             clientSecret: current.api.clientSecret,
+          },
+        };
+      }
+      if (testPayload?.api?.password && testPayload.api.password.includes('****')) {
+        const current = configManager.getConfig();
+        testPayload = {
+          ...testPayload,
+          api: {
+            ...testPayload.api,
+            password: current.api.password,
           },
         };
       }
@@ -379,6 +502,49 @@ export function createApiRouter(
       res.json({ success: true, draft, archiveResult });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  });
+
+  // 9. 代理 PingCode 图片/附件资源（统一复用 PingCodeClient.fetchAsset，兼容企业令牌 public_image_token 与 302 跨域预签名）
+  router.get('/proxy-asset', async (req: Request, res: Response) => {
+    const rawUrl = (req.query.url as string || '').trim();
+    if (!rawUrl) {
+      res.status(400).json({ success: false, error: '缺少 url 参数' });
+      return;
+    }
+
+    if (!/^https?:\/\//i.test(rawUrl) && !rawUrl.startsWith('/')) {
+      res.status(400).json({ success: false, error: '不支持的 url 协议' });
+      return;
+    }
+
+    try {
+      const config = configManager.getConfig();
+      let publicImageToken = (req.query.token as string || '').trim() || undefined;
+      const taskId = (req.query.taskId as string || '').trim() || undefined;
+
+      if (!publicImageToken && taskId && (config.api.authMode || 'client_credentials') === 'client_credentials') {
+        try {
+          const detail = await client.getWorkItemDetail(taskId);
+          publicImageToken = detail.public_image_token;
+        } catch {
+          // 忽略补查失败，交由 fetchAsset 兜底处理
+        }
+      }
+
+      const fetched = await client.fetchAsset(rawUrl, { publicImageToken });
+      if (!fetched) {
+        res.status(404).send('Not Found');
+        return;
+      }
+
+      res.setHeader('Content-Type', fetched.contentType || 'application/octet-stream');
+      res.setHeader('Content-Length', String(fetched.buffer.length));
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.status(fetched.status || 200).send(fetched.buffer);
+    } catch (err) {
+      console.error(`[ProxyAsset] 代理异常: ${rawUrl}`, err);
+      res.status(502).json({ success: false, error: (err as Error).message });
     }
   });
 

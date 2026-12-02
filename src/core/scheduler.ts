@@ -10,6 +10,7 @@ export interface SyncStatus {
   lastResult: {
     success: boolean;
     created: number;
+    updated?: number;
     skipped: number;
     totalFetched: number;
     error?: string;
@@ -53,12 +54,13 @@ export class TaskScheduler {
     this.isSyncing = true;
     try {
       const items = await this.client.searchWorkItems();
-      const { created, skipped } = await this.taskStore.saveIncomingWorkItems(items, this.client);
+      const { created, skipped, updated } = await this.taskStore.saveIncomingWorkItems(items, this.client);
 
 
       const result = {
         success: true,
         created,
+        updated,
         skipped,
         totalFetched: items.length,
       };
@@ -67,13 +69,14 @@ export class TaskScheduler {
       this.status.lastResult = result;
       this.updateNextSyncTime();
 
-      console.log(`[TaskScheduler] 同步完成: 拉取 ${items.length} 项，新建本地 ${created} 项，跳过/保留 ${skipped} 项`);
+      console.log(`[TaskScheduler] 同步完成: 拉取 ${items.length} 项，新建本地 ${created} 项，更新/自愈 ${updated} 项，跳过/保留 ${skipped} 项`);
       return result;
     } catch (err) {
       const errorMsg = (err as Error).message;
       const result = {
         success: false,
         created: 0,
+        updated: 0,
         skipped: 0,
         totalFetched: 0,
         error: errorMsg,

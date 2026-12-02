@@ -3,16 +3,57 @@ import path from 'path';
 import dotenv from 'dotenv';
 import { DevHubConfig } from './types.js';
 
+// 加载 .env 环境变量（如果存在）
 dotenv.config();
 
 export const DEFAULT_CONFIG_FILE = 'pingcode.config.json';
 
+/**
+ * 从环境变量读取敏感配置，优先级最高
+ * 这样真实凭证可以放在 .env 文件中，不进入代码仓库
+ */
+function getEnvApiConfig() {
+  // 测试环境下跳过环境变量读取，避免干扰单元测试
+  if (process.env.NODE_ENV === 'test') {
+    return {};
+  }
+  return {
+    baseUrl: process.env.PINGCODE_BASE_URL || undefined,
+    clientId: process.env.PINGCODE_CLIENT_ID || undefined,
+    clientSecret: process.env.PINGCODE_CLIENT_SECRET || undefined,
+    authMode: (process.env.PINGCODE_AUTH_MODE as 'client_credentials' | 'authorization_code') || undefined,
+    username: process.env.PINGCODE_USERNAME || undefined,
+    password: process.env.PINGCODE_PASSWORD || undefined,
+    teamDomain: process.env.PINGCODE_TEAM_DOMAIN || undefined,
+  };
+}
+
+function getEnvFilterConfig() {
+  // 测试环境下跳过环境变量读取，避免干扰单元测试
+  if (process.env.NODE_ENV === 'test') {
+    return {};
+  }
+  const projectIdsRaw = process.env.PINGCODE_PROJECT_IDS;
+  const assignee = process.env.PINGCODE_ASSIGNEE;
+  return {
+    projectIds: projectIdsRaw ? projectIdsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined,
+    assignee: assignee || undefined,
+  };
+}
+
 export const DEFAULT_CONFIG: DevHubConfig = {
   api: {
-    baseUrl: process.env.PINGCODE_BASE_URL || 'https://open.pingcode.com',
-    clientId: process.env.PINGCODE_CLIENT_ID || '',
-    clientSecret: process.env.PINGCODE_CLIENT_SECRET || '',
+    baseUrl: 'https://open.pingcode.com',
+    clientId: '',
+    clientSecret: '',
     timeoutMs: 15000,
+    authMode: 'client_credentials',
+    username: '',
+    password: '',
+    accessToken: '',
+    refreshToken: '',
+    tokenExpiresAt: 0,
+    teamDomain: '',
   },
   filter: {
     projectIds: [],
@@ -27,6 +68,7 @@ export const DEFAULT_CONFIG: DevHubConfig = {
     openInVsCodeOnStart: true,
     enableFileWatcher: true,
     downloadAssets: true,
+    maxAttachmentSizeMB: 20,
   },
 
   pollIntervalMinutes: 5,
@@ -103,7 +145,7 @@ export class ConfigManager {
 
   public saveConfig(newConfig: Partial<DevHubConfig>): DevHubConfig {
     try {
-      const merged = this.mergeConfig(this.currentConfig, newConfig);
+      const merged = this.mergeConfig(this.currentConfig, newConfig, true);
       const dir = path.dirname(this.configPath);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
@@ -116,16 +158,69 @@ export class ConfigManager {
     }
   }
 
-  private mergeConfig(base: DevHubConfig, incoming: any): DevHubConfig {
+  private mergeConfig(base: DevHubConfig, incoming: any, isRuntimeUpdate = false): DevHubConfig {
     const baseCopy = deepClone(base);
+
+    // 环境变量作为默认兜底（不强行覆盖用户在 Web 设置界面或配置文件中显式设置的值）
+    const envApi = getEnvApiConfig();
+    const envFilter = getEnvFilterConfig();
+
+    const mergedApi = {
+      ...baseCopy.api,
+      ...(envApi.baseUrl !== undefined && !baseCopy.api.baseUrl && { baseUrl: envApi.baseUrl }),
+      ...(envApi.clientId !== undefined && !baseCopy.api.clientId && { clientId: envApi.clientId }),
+      ...(envApi.clientSecret !== undefined && !baseCopy.api.clientSecret && { clientSecret: envApi.clientSecret }),
+      ...(envApi.authMode !== undefined && { authMode: envApi.authMode }),
+      ...(envApi.username !== undefined && !baseCopy.api.username && { username: envApi.username }),
+      ...(envApi.password !== undefined && !baseCopy.api.password && { password: envApi.password }),
+      ...(envApi.teamDomain !== undefined && !baseCopy.api.teamDomain && { teamDomain: envApi.teamDomain }),
+      ...(incoming?.api || {}),
+    };
+
+    // 如果 incoming 中对应字段为空字符串，而 envApi 中有值，则用 envApi 兜底（保护敏感凭证免写明文到 json）
+    if (!mergedApi.clientId && envApi.clientId) mergedApi.clientId = envApi.clientId;
+    if (!mergedApi.clientSecret && envApi.clientSecret) mergedApi.clientSecret = envApi.clientSecret;
+    if (!mergedApi.username && envApi.username) mergedApi.username = envApi.username;
+    if (!mergedApi.password && envApi.password) mergedApi.password = envApi.password;
+    if (!mergedApi.teamDomain && envApi.teamDomain) mergedApi.teamDomain = envApi.teamDomain;
+
+    // 对 authMode 做白名单校验
+    const rawAuthMode = incoming?.api?.authMode || envApi.authMode || baseCopy.api.authMode;
+    mergedApi.authMode = rawAuthMode === 'authorization_code' || rawAuthMode === 'client_credentials'
+      ? rawAuthMode
+      : 'client_credentials';
+
+    // 项目列表优先级：
+    // 1. 运行时保存设置（如在 Web 界面修改/清空项目）直接使用 incoming.filter.projectIds
+    // 2. 配置文件中有非空 projectIds 时优先使用配置文件的值
+    // 3. 否则使用环境变量 PINGCODE_PROJECT_IDS 或 baseCopy 兜底
+    let resolvedProjectIds: string[];
+    const baseProjectIds = baseCopy.filter.projectIds || [];
+    if (Array.isArray(incoming?.filter?.projectIds)) {
+      if (isRuntimeUpdate || incoming.filter.projectIds.length > 0) {
+        resolvedProjectIds = [...incoming.filter.projectIds];
+      } else {
+        resolvedProjectIds = envFilter.projectIds ? [...envFilter.projectIds] : [...baseProjectIds];
+      }
+    } else {
+      resolvedProjectIds = baseProjectIds.length > 0
+        ? [...baseProjectIds]
+        : (envFilter.projectIds ? [...envFilter.projectIds] : []);
+    }
+
+    const resolvedAssignee = (incoming?.filter?.assignee !== undefined && (isRuntimeUpdate || incoming.filter.assignee !== ''))
+      ? incoming.filter.assignee
+      : (baseCopy.filter.assignee || envFilter.assignee || '');
+
     const result: DevHubConfig = {
       ...baseCopy,
       ...incoming,
-      api: { ...baseCopy.api, ...(incoming?.api || {}) },
+      api: mergedApi,
       filter: {
         ...baseCopy.filter,
         ...(incoming?.filter || {}),
-        projectIds: incoming?.filter?.projectIds ? [...incoming.filter.projectIds] : baseCopy.filter.projectIds,
+        projectIds: resolvedProjectIds,
+        assignee: resolvedAssignee,
         fetchStatuses: incoming?.filter?.fetchStatuses ? [...incoming.filter.fetchStatuses] : baseCopy.filter.fetchStatuses,
         types: incoming?.filter?.types ? [...incoming.filter.types] : baseCopy.filter.types,
       },

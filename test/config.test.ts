@@ -20,6 +20,8 @@ describe('ConfigManager', () => {
 
     expect(config.port).toBe(3780);
     expect(config.workflow.completedTargetStatus).toBe('待部署');
+    expect(config.workflow.maxAttachmentSizeMB).toBe(20);
+    expect(config.api.authMode).toBe('client_credentials');
     expect(fs.existsSync(testConfigPath)).toBe(true);
   });
 
@@ -64,5 +66,21 @@ describe('ConfigManager', () => {
     manager.saveConfig({ port: 999999 });
     const config = manager.getConfig();
     expect(config.port).toBe(3780);
+  });
+
+  it('should save and restore authorization_code auth mode', () => {
+    const manager = new ConfigManager(testConfigPath);
+    manager.saveConfig({
+      api: {
+        authMode: 'authorization_code',
+        username: 'testuser',
+        password: 'testpass',
+      },
+    });
+
+    const config = manager.getConfig();
+    expect(config.api.authMode).toBe('authorization_code');
+    expect(config.api.username).toBe('testuser');
+    expect(config.api.password).toBe('testpass');
   });
 });

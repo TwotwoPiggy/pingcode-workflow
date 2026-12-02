@@ -149,5 +149,27 @@ describe('Server API Routes & Security', () => {
     const json = await res.json();
     expect(json.success).toBe(false);
   });
+
+  it('GET /api/tasks/:id/prompt should preserve localized asset markdown paths', async () => {
+    await fetch(`${baseUrl}/api/tasks/sync`, { method: 'POST' });
+
+    const res = await fetch(`${baseUrl}/api/tasks/DEV-101/prompt`);
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.success).toBe(true);
+    expect(json.prompt).toContain('../assets/DEV-101/att_1_oauth-timeout-screenshot.png');
+    expect(json.prompt).not.toContain('workflow_status:');
+  });
+
+  it('GET /api/proxy-asset should validate protocol and serve asset bytes via fetchAsset', async () => {
+    const badRes = await fetch(`${baseUrl}/api/proxy-asset?url=${encodeURIComponent('file:///etc/passwd')}`);
+    expect(badRes.status).toBe(400);
+
+    const okRes = await fetch(
+      `${baseUrl}/api/proxy-asset?url=${encodeURIComponent('https://atlas.pingcode.com/files/public/mock-123')}`
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get('content-type')).toContain('image/png');
+  });
 });
 

@@ -96,6 +96,11 @@
         <button class="filter-pill" data-filter="priority" data-value="normal">普通/中低</button>
       </div>
 
+      <div class="filter-pills-group" id="projectPillsGroup">
+        <span class="pill-label">项目:</span>
+        <button class="filter-pill active" data-filter="project" data-value="all">全部</button>
+      </div>
+
       <div class="filter-match-count" id="filterMatchCount">匹配 0 项</div>
     </section>
 
@@ -167,19 +172,56 @@
           <button class="btn-close" id="btnCloseSettings">&times;</button>
         </div>
         <div class="modal-body">
+          <!-- 鉴权方式选择 -->
+          <div class="form-group">
+            <label>🔐 鉴权方式 (Auth Mode)</label>
+            <select id="cfgAuthMode" title="鉴权方式" onchange="window.app.toggleAuthMode()">
+              <option value="client_credentials">客户端凭据模式 (Client Credentials) - 企业级令牌</option>
+              <option value="authorization_code">授权码模式 (Authorization Code) - 用户级令牌</option>
+            </select>
+            <small class="form-hint">客户端凭据模式适合服务间调用；授权码模式以用户身份登录，只需用户名和密码</small>
+          </div>
+          
           <div class="form-group">
             <label>API 基础地址 (Base URL)</label>
-            <input type="text" id="cfgBaseUrl" placeholder="https://open.pingcode.com">
+            <input type="text" id="cfgBaseUrl" placeholder="https://open.pingcode.com" title="API 基础地址">
           </div>
+
+          <!-- 授权码模式专用字段（置顶：登录只需用户名密码） -->
+          <div id="authCodeFields" style="display:none;">
+            <div class="form-group">
+              <label>🌐 团队域名 (Team Domain)</label>
+              <input type="text" id="cfgTeamDomain" placeholder="如：your-team-domain" title="PingCode 团队域名前缀">
+              <small class="form-hint">您的 PingCode 地址中 <b>xxx</b>.pingcode.com 的 <b>xxx</b> 部分</small>
+            </div>
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label>PingCode 用户名 *</label>
+                <input type="text" id="cfgUsername" placeholder="您的 PingCode 登录用户名" title="PingCode 用户名">
+              </div>
+              <div class="form-group flex-1">
+                <label>PingCode 密码 *</label>
+                <input type="password" id="cfgPassword" placeholder="••••••••••" title="PingCode 密码">
+              </div>
+            </div>
+            <small class="form-hint">授权码模式仅需用户名和密码即可登录，登录后会自动完成授权→获取令牌的完整流程</small>
+          </div>
+
           <div class="form-row">
             <div class="form-group flex-1">
-              <label>Client ID</label>
-              <input type="text" id="cfgClientId" placeholder="PingCode 应用 Client ID">
+              <label id="lblClientId">Client ID</label>
+              <input type="text" id="cfgClientId" placeholder="PingCode 应用 Client ID" title="Client ID">
             </div>
             <div class="form-group flex-1">
-              <label>Client Secret</label>
-              <input type="password" id="cfgClientSecret" placeholder="••••••••••••••••">
+              <label id="lblClientSecret">Client Secret</label>
+              <input type="password" id="cfgClientSecret" placeholder="••••••••••••••••" title="Client Secret">
             </div>
+          </div>
+          <small class="form-hint" id="clientIdHint" style="display:none;">授权码模式下 Client ID / Secret 仅在换取令牌阶段使用，若未配置则仅完成登录</small>
+          <div class="form-group">
+            <label>📦 关注的项目 / 胶囊配置 (以逗号分隔，留空则拉取全部并自动提取)</label>
+            <input type="text" id="cfgProjectIds" placeholder="如：DEV, PROJ, 核心系统研发（支持项目名称、前缀或项目 ID）" title="PingCode 项目配置（支持项目名称、编号前缀或 24 位项目 ID）">
+            <small class="form-hint">支持填写<b>项目名称(projectName)</b>、<b>任务编号前缀(如 PROJ)</b>或 24 位项目 ID；保存后既用于任务拉取过滤，也会直接生成看板顶部的项目胶囊</small>
           </div>
           <div class="form-group">
             <label>抓取的目标状态 (以英文逗号分隔)</label>
@@ -193,7 +235,7 @@
             </div>
             <div class="form-group flex-1">
               <label>定时轮询间隔 (分钟, 0为关闭)</label>
-              <input type="number" id="cfgPollInterval" min="0" value="5">
+              <input type="number" id="cfgPollInterval" min="0" value="5" title="定时轮询间隔（分钟）">
             </div>
           </div>
           <div class="form-row checkbox-row">
@@ -218,8 +260,19 @@
           </div>
           <div class="test-result" id="testResultBox" style="display:none;"></div>
 
+          <!-- 验证码区域（授权码模式专用） -->
+          <div id="captchaFields" style="display:none; margin-top: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-secondary);">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <img id="captchaImg" src="" alt="验证码" style="height: 48px; border: 1px solid var(--border); border-radius: 4px; cursor: pointer;" title="点击刷新验证码">
+              <input type="text" id="captchaCode" placeholder="输入验证码" title="验证码" style="flex: 1; min-width: 100px;">
+              <button class="btn btn-secondary" id="btnRefreshCaptcha" title="刷新验证码" style="padding: 6px 10px;">🔄</button>
+            </div>
+            <small class="form-hint">点击图片或刷新按钮可更换验证码</small>
+          </div>
+
         </div>
         <div class="modal-footer">
+          <button class="btn btn-secondary" id="btnLoginAuthCode" style="display:none;">🔑 授权码登录</button>
           <button class="btn btn-secondary" id="btnTestConn">测试连接</button>
           <button class="btn btn-primary" id="btnSaveSettings">保存配置</button>
         </div>
@@ -245,7 +298,7 @@
           </div>
           <div class="form-group">
             <label>Markdown 预览内容</label>
-            <textarea id="relMarkdownContent" rows="12" readonly class="code-textarea"></textarea>
+            <textarea id="relMarkdownContent" rows="12" readonly class="code-textarea" title="Release Notes Markdown 预览" placeholder="Release Notes 将在此显示..."></textarea>
           </div>
           <p class="release-tip">💡 点击“确认发布并归档”后，系统将在 <code>releases/</code> 目录下生成发布文件，并将当前全部“待部署”任务自动移入“已归档”目录。</p>
         </div>

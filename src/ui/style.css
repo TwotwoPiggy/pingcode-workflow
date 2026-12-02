@@ -438,8 +438,15 @@ body {
 
 .tag-priority {
   font-size: 11px;
-  color: var(--text-muted);
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-weight: 500;
 }
+.tag-priority.pri-highest { background: rgba(255, 77, 79, 0.1); color: #ff4d4f; }
+.tag-priority.pri-high    { background: rgba(250, 140, 22, 0.1); color: #fa8c16; }
+.tag-priority.pri-normal  { background: rgba(250, 219, 20, 0.15); color: #d48806; }
+.tag-priority.pri-low     { background: rgba(24, 144, 255, 0.1); color: #1890ff; }
+.tag-priority.pri-lowest  { background: rgba(82, 196, 26, 0.1); color: #52c41a; }
 
 .card-identifier {
   font-family: 'Fira Code', monospace;

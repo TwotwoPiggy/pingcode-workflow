@@ -59,5 +59,66 @@ describe('MarkdownEngine 单元测试', () => {
     const md = engine.htmlToMarkdown(html, map);
     expect(md).toContain('../assets/DEV-101/img_1.png');
   });
+
+  it('应该兼容 &amp; HTML 转义实体的图片 URL 提取与本地化替换', () => {
+    const html = '<p>截图：<img src="https://atlas.pingcode.com/files/public/abc?w=100&amp;h=200" /></p>';
+    const urls = engine.extractImageUrls(html);
+    expect(urls).toEqual(['https://atlas.pingcode.com/files/public/abc?w=100&h=200']);
+
+    const map = new Map<string, string>([
+      ['https://atlas.pingcode.com/files/public/abc?w=100&h=200', '../assets/DEV-101/img_1.png'],
+    ]);
+    const md = engine.htmlToMarkdown(html, map);
+    expect(md).toContain('../assets/DEV-101/img_1.png');
+    expect(md).not.toContain('atlas.pingcode.com');
+  });
+
+  it('应该在任务 Markdown 中正确渲染独立图片附件、非图片文件链接及超限提示', () => {
+    const md = engine.generateTaskMarkdown(
+      mockItem,
+      'pending',
+      undefined,
+      [
+        {
+          name: 'error-screen.png',
+          relativePath: '../assets/DEV-101/att_1_error-screen.png',
+          isImage: true,
+          size: 20480,
+        },
+        {
+          name: 'trace.json',
+          relativePath: '../assets/DEV-101/att_2_trace.json',
+          isImage: false,
+          size: 512,
+        },
+        {
+          name: 'dump.zip',
+          relativePath: '',
+          isImage: false,
+          size: 31457280,
+          skippedReason: '超过 20 MB 下载上限，请在 PingCode 网页端查看',
+        },
+      ],
+      { attachmentsSynced: true }
+    );
+
+    expect(md).toContain('attachments_synced: "true"');
+    expect(md).toContain('## 📎 任务附件与截图');
+    expect(md).toContain('![error-screen.png](../assets/DEV-101/att_1_error-screen.png)');
+    expect(md).toContain('[trace.json (512 B)](../assets/DEV-101/att_2_trace.json)');
+    expect(md).toContain('超过 20 MB 下载上限');
+  });
+
+  it('generateCopyablePrompt 在 isMarkdown=true 时应保留本地图片与附件路径且剥离 Frontmatter', () => {
+    const mdContent = engine.generateTaskMarkdown(
+      mockItem,
+      'pending',
+      undefined,
+      [{ name: 'shot.png', relativePath: '../assets/DEV-101/att_1_shot.png', isImage: true }]
+    );
+    const prompt = engine.generateCopyablePrompt({ ...mockItem, description: mdContent }, true);
+    expect(prompt).not.toContain('workflow_status:');
+    expect(prompt).toContain('![shot.png](../assets/DEV-101/att_1_shot.png)');
+  });
 });
 

@@ -11,7 +11,9 @@
     search: '',
     type: 'all',
     priority: 'all',
+    project: 'all',
   };
+  let availableProjects = []; // [{id, name, identifier}] 从任务中动态提取
 
   // DOM 元素引用
   const countPending = document.getElementById('countPending');
@@ -46,7 +48,9 @@
   const btnCloseSettings = document.getElementById('btnCloseSettings');
   const btnSaveSettings = document.getElementById('btnSaveSettings');
   const btnTestConn = document.getElementById('btnTestConn');
+  const btnLoginAuthCode = document.getElementById('btnLoginAuthCode');
   const testResultBox = document.getElementById('testResultBox');
+  const authCodeFields = document.getElementById('authCodeFields');
 
   const modalRelease = document.getElementById('modalRelease');
   const btnCloseRelease = document.getElementById('btnCloseRelease');
@@ -64,8 +68,8 @@
   async function init() {
     bindEvents();
     setupSSE();
-    await loadTasks();
     await loadConfig();
+    await loadTasks();
     await loadSyncStatus();
     // 每 15 秒同步一次 UI 状态
     setInterval(loadSyncStatus, 15000);
@@ -102,6 +106,7 @@
       if (data.success) {
         tasks = data.tasks || [];
         currentGrouped = data.grouped || {};
+        updateProjectPills(tasks);
         renderKanban(currentGrouped);
       } else {
         showToast('加载任务列表失败: ' + (data.error || '未知错误'), 'error');
@@ -109,6 +114,131 @@
     } catch (err) {
       showToast('加载任务列表失败: ' + err.message, 'error');
     }
+  }
+
+  // 从配置与任务列表中提取项目信息并动态生成项目过滤 pills
+  // 结合用户在设置界面配置的 filter.projectIds（支持项目名、前缀或 ID）与本地任务自动提取的项目
+  function updateProjectPills(taskList) {
+    const projectMap = new Map(); // key: 归一化标识(前缀或项目名), value: {ids: Set, name, identifier, filterKey}
+
+    // 1. 先从本地已有的任务列表中提取项目信息
+    for (const t of (taskList || [])) {
+      const prefix = (t.identifier || '').split('-')[0]?.trim() || '';
+      const projName = (t.projectName || '').trim();
+      const pid = (t.projectId || '').trim();
+      const key = (prefix || projName || pid).toLowerCase();
+      if (!key) continue;
+
+      if (!projectMap.has(key)) {
+        projectMap.set(key, {
+          ids: new Set(),
+          name: projName || prefix || pid,
+          identifier: prefix || projName || pid,
+          filterKey: prefix || projName || pid,
+        });
+      }
+      const entry = projectMap.get(key);
+      if (pid) entry.ids.add(pid.toLowerCase());
+      if (projName && (!entry.name || entry.name === entry.identifier)) {
+        entry.name = projName;
+      }
+    }
+
+    // 2. 合并设置中配置的 filter.projectIds（即使新配置的项目当前还没有拉取到任务，也会显示胶囊）
+    const configuredProjects = currentConfig?.filter?.projectIds || [];
+    for (const rawCfg of configuredProjects) {
+      const cfgItem = (rawCfg || '').trim();
+      if (!cfgItem) continue;
+      const cfgLower = cfgItem.toLowerCase();
+
+      // 检查是否已经与任务提取出的项目匹配（按前缀、项目名或 24 位 ID）
+      let matchedEntry = null;
+      for (const entry of projectMap.values()) {
+        if (
+          entry.identifier.toLowerCase() === cfgLower ||
+          entry.name.toLowerCase() === cfgLower ||
+          entry.ids.has(cfgLower) ||
+          (entry.name && entry.name.toLowerCase().includes(cfgLower))
+        ) {
+          matchedEntry = entry;
+          break;
+        }
+      }
+
+      if (!matchedEntry) {
+        // 如果是 24 位 Hex ID 则截取短显示，如果是项目名或前缀则直接显示
+        const isHexId = /^[a-f0-9]{24}$/i.test(cfgItem);
+        const displayLabel = isHexId ? `ID:${cfgItem.substring(0, 6)}` : cfgItem;
+        projectMap.set(cfgLower, {
+          ids: new Set(isHexId ? [cfgLower] : []),
+          name: cfgItem,
+          identifier: displayLabel,
+          filterKey: cfgItem,
+        });
+      }
+    }
+
+    availableProjects = Array.from(projectMap.values()).map(p => ({
+      ...p,
+      id: p.filterKey,
+      label: p.name && p.name !== p.identifier && !/^[a-f0-9]{24}$/i.test(p.name)
+        ? `${p.name} (${p.identifier})`
+        : (p.identifier || p.name),
+    })).sort((a, b) =>
+      (a.label || '').localeCompare(b.label || '')
+    );
+
+    // 若当前选中的项目过滤项已不存在，重置回 all
+    if (
+      filterState.project !== 'all' &&
+      !availableProjects.some(p => p.id.toLowerCase() === filterState.project.toLowerCase())
+    ) {
+      filterState.project = 'all';
+    }
+
+    const group = document.getElementById('projectPillsGroup');
+    if (!group) return;
+    // 保留 "全部" 按钮，清除其余
+    const allBtn = group.querySelector('[data-value="all"]');
+    group.innerHTML = '';
+    const label = document.createElement('span');
+    label.className = 'pill-label';
+    label.textContent = '项目:';
+    group.appendChild(label);
+    if (filterState.project === 'all') {
+      allBtn.classList.add('active');
+    } else {
+      allBtn.classList.remove('active');
+    }
+    group.appendChild(allBtn);
+
+    for (const p of availableProjects) {
+      const btn = document.createElement('button');
+      btn.className = 'filter-pill';
+      btn.setAttribute('data-filter', 'project');
+      btn.setAttribute('data-value', p.id);
+      btn.textContent = p.label;
+      btn.title = p.name;
+      if (filterState.project.toLowerCase() === p.id.toLowerCase()) {
+        btn.classList.add('active');
+        allBtn.classList.remove('active');
+      }
+      btn.addEventListener('click', () => {
+        group.querySelectorAll('.filter-pill').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        filterState.project = p.id;
+        renderFilteredKanban();
+      });
+      group.appendChild(btn);
+    }
+
+    // "全部" 按钮点击
+    allBtn.addEventListener('click', () => {
+      group.querySelectorAll('.filter-pill').forEach(b => b.classList.remove('active'));
+      allBtn.classList.add('active');
+      filterState.project = 'all';
+      renderFilteredKanban();
+    });
   }
 
   // 重新按当前筛选条件渲染
@@ -125,6 +255,8 @@
         if (data.success) {
           currentConfig = data.config;
           populateSettingsForm(currentConfig);
+          updateProjectPills(tasks);
+          renderFilteredKanban();
         }
       }
     } catch (err) {
@@ -206,6 +338,22 @@
         if (filterState.priority === 'normal' && (p.includes('高') || p.includes('紧') || p.includes('high') || p.includes('urgent'))) return false;
       }
 
+      // 4. 项目过滤（兼容任务编号前缀、项目名称 projectName 与 projectId）
+      if (filterState.project !== 'all') {
+        const target = filterState.project.trim().toLowerCase();
+        const taskPrefix = ((task.identifier || '').split('-')[0] || '').trim().toLowerCase();
+        const taskProjName = (task.projectName || '').trim().toLowerCase();
+        const taskProjId = (task.projectId || '').trim().toLowerCase();
+        if (
+          taskPrefix !== target &&
+          taskProjName !== target &&
+          taskProjId !== target &&
+          !(taskProjName && taskProjName.includes(target))
+        ) {
+          return false;
+        }
+      }
+
       return true;
     };
 
@@ -218,7 +366,7 @@
     const totalAll = rawPending.length + rawInProgress.length + rawCompleted.length + rawArchived.length;
 
     if (filterMatchCount) {
-      if (filterState.search || filterState.type !== 'all' || filterState.priority !== 'all') {
+      if (filterState.search || filterState.type !== 'all' || filterState.priority !== 'all' || filterState.project !== 'all') {
         filterMatchCount.textContent = `匹配 ${totalFiltered} / ${totalAll} 项`;
         filterMatchCount.style.color = 'var(--primary)';
       } else {
@@ -266,7 +414,7 @@
 
       const safeId = escapeHtml(task.identifier);
       const safeJsId = task.identifier.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      const safePingcodeUrl = task.pingcodeUrl && /^https?:\/\//i.test(task.pingcodeUrl) ? task.pingcodeUrl : '';
+      const safePingcodeUrl = task.pingcodeUrl && /^https?:\/\//i.test(task.pingcodeUrl) && !/[<>{}|\\^`]/.test(task.pingcodeUrl) ? task.pingcodeUrl : '';
 
       // 动作按钮按状态定制 (支持推进与回滚)
       let flowBtnHtml = '';
@@ -288,15 +436,25 @@
         `;
       }
 
-      // 组装卡片 DOM (全部动态字段经转义防御 XSS，包含 Git 分支与 Commit 快捷按钮)
-      card.innerHTML = `
-        <div class="card-top">
-          <div class="badge-group">
-            <span class="tag-type ${escapeHtml(typeClass)}">${escapeHtml(typeLabel)}</span>
-            <span class="tag-priority">${escapeHtml(task.priority)}</span>
-          </div>
-          <span class="card-identifier">${safeId}</span>
-        </div>
+// 组装卡片 DOM (全部动态字段经转义防御 XSS，包含 Git 分支与 Commit 快捷按钮)
+const priName = (task.priority || '').trim();
+const priClass = (function() {
+  const n = priName.toLowerCase();
+  if (n.includes('最高') || n === 'highest' || n === 'urgent') return 'pri-highest';
+  if (n.includes('较高') || n.includes('高') || n === 'high') return 'pri-high';
+  if (n.includes('普通') || n === 'normal' || n === 'medium') return 'pri-normal';
+  if (n.includes('较低') || n.includes('低') || n === 'low') return 'pri-low';
+  if (n.includes('最低') || n === 'lowest') return 'pri-lowest';
+  return '';
+})();
+card.innerHTML = `
+<div class="card-top">
+<div class="badge-group">
+<span class="tag-type ${escapeHtml(typeClass)}">${escapeHtml(typeLabel)}</span>
+<span class="tag-priority ${escapeHtml(priClass)}">${escapeHtml(task.priority)}</span>
+</div>
+<span class="card-identifier">${safeId}</span>
+</div>
         <div class="card-title">${escapeHtml(task.title)}</div>
         <div class="card-info">
           <span>📁 ${escapeHtml(task.projectName)}</span>
@@ -307,7 +465,7 @@
             🚀 VSCode
           </button>
           ${safePingcodeUrl ? `
-          <a class="action-btn" href="${escapeHtml(safePingcodeUrl)}" target="_blank" rel="noopener noreferrer" title="跳转 PingCode Web 端">
+          <a class="action-btn" href="${encodeURI(safePingcodeUrl)}" target="_blank" rel="noopener noreferrer" title="跳转 PingCode Web 端">
             🌐 PingCode
           </a>` : ''}
           <button class="action-btn" title="在系统资源管理器中打开定位" onclick="window.app.openInExplorer('${safeJsId}')">
@@ -355,6 +513,91 @@
 
   // --- 全局暴露的动作方法 ---
   window.app = {
+    // 切换鉴权模式表单显示
+    toggleAuthMode() {
+      const mode = document.getElementById('cfgAuthMode').value;
+      const show = mode === 'authorization_code';
+      authCodeFields.style.display = show ? 'block' : 'none';
+      btnLoginAuthCode.style.display = show ? 'inline-flex' : 'none';
+      const captchaFields = document.getElementById('captchaFields');
+      if (captchaFields) {
+        captchaFields.style.display = show ? 'block' : 'none';
+      }
+
+      // 授权码模式下，Client ID/Secret 标为可选
+      const lblClientId = document.getElementById('lblClientId');
+      const lblClientSecret = document.getElementById('lblClientSecret');
+      const clientIdHint = document.getElementById('clientIdHint');
+      if (show) {
+        lblClientId.textContent = 'Client ID (可选)';
+        lblClientSecret.textContent = 'Client Secret (可选)';
+        clientIdHint.style.display = 'block';
+        // 自动加载验证码
+        window.app.refreshCaptcha();
+      } else {
+        lblClientId.textContent = 'Client ID';
+        lblClientSecret.textContent = 'Client Secret';
+        clientIdHint.style.display = 'none';
+      }
+    },
+
+    // 刷新验证码图片
+    async refreshCaptcha() {
+      const captchaImg = document.getElementById('captchaImg');
+      const captchaCode = document.getElementById('captchaCode');
+      if (!captchaImg) return;
+      try {
+        const res = await fetch(`${API_BASE}/auth/captcha`);
+        const cookie = res.headers.get('X-Captcha-Cookie') || '';
+        const svgText = await res.text();
+        // 将 SVG 转为 data URL 显示
+        const dataUrl = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(svgText)));
+        captchaImg.src = dataUrl;
+        captchaImg.dataset.cookie = cookie;
+        if (captchaCode) captchaCode.value = '';
+      } catch (err) {
+        console.error('刷新验证码失败:', err);
+      }
+    },
+
+    // 授权码模式登录
+    async loginWithAuthCode() {
+      const payload = getSettingsPayload();
+      // 附加验证码
+      const captchaCode = document.getElementById('captchaCode')?.value?.trim() || '';
+      const captchaCookie = document.getElementById('captchaImg')?.dataset?.cookie || '';
+      payload.captchaCode = captchaCode;
+      payload.captchaCookie = captchaCookie;
+      btnLoginAuthCode.disabled = true;
+      btnLoginAuthCode.textContent = '登录中...';
+      testResultBox.style.display = 'none';
+      try {
+        const res = await fetch(`${API_BASE}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        testResultBox.style.display = 'block';
+        if (data.success) {
+          testResultBox.className = 'test-result success';
+          testResultBox.textContent = `✅ ${data.message} (Token: ${data.tokenPreview || '***'})`;
+          // 刷新配置
+          await loadConfig();
+        } else {
+          testResultBox.className = 'test-result error';
+          testResultBox.textContent = `❌ ${data.message}`;
+        }
+      } catch (err) {
+        testResultBox.style.display = 'block';
+        testResultBox.className = 'test-result error';
+        testResultBox.textContent = `❌ 登录异常: ${err.message}`;
+      } finally {
+        btnLoginAuthCode.disabled = false;
+        btnLoginAuthCode.textContent = '🔑 授权码登录';
+      }
+    },
+
     // 状态流转
     async transitionTask(identifier, targetStatus) {
       try {
@@ -500,7 +743,8 @@
         if (data.success) {
           const r = data.result;
           if (r.success) {
-            showToast(`同步完成！拉取 ${r.totalFetched} 项，新建本地待办 ${r.created} 项`, 'success');
+            const updateMsg = r.updated ? `，更新/补全资源 ${r.updated} 项` : '';
+            showToast(`同步完成！拉取 ${r.totalFetched} 项，新建本地待办 ${r.created} 项${updateMsg}`, 'success');
             await loadTasks();
           } else {
             showToast(`同步提示: ${r.error || '未知错误'}`, 'error');
@@ -594,6 +838,24 @@
         btnSaveSettings.disabled = false;
       }
     });
+
+    btnLoginAuthCode.addEventListener('click', () => {
+      window.app.loginWithAuthCode();
+    });
+
+    // 验证码图片点击刷新
+    const captchaImg = document.getElementById('captchaImg');
+    if (captchaImg) {
+      captchaImg.addEventListener('click', () => {
+        window.app.refreshCaptcha();
+      });
+    }
+    const btnRefreshCaptcha = document.getElementById('btnRefreshCaptcha');
+    if (btnRefreshCaptcha) {
+      btnRefreshCaptcha.addEventListener('click', () => {
+        window.app.refreshCaptcha();
+      });
+    }
 
     // 测试连接 (直接传递当前表单数据进行验证，不破坏性覆盖已保存配置)
     btnTestConn.addEventListener('click', async () => {
@@ -711,9 +973,14 @@
   // 填充设置表单
   function populateSettingsForm(config) {
     if (!config) return;
+    document.getElementById('cfgAuthMode').value = config.api?.authMode || 'client_credentials';
     document.getElementById('cfgBaseUrl').value = config.api?.baseUrl || 'https://open.pingcode.com';
     document.getElementById('cfgClientId').value = config.api?.clientId || '';
     document.getElementById('cfgClientSecret').value = config.api?.clientSecret || '';
+    document.getElementById('cfgUsername').value = config.api?.username || '';
+    document.getElementById('cfgPassword').value = config.api?.password || '';
+    document.getElementById('cfgTeamDomain').value = config.api?.teamDomain || '';
+    document.getElementById('cfgProjectIds').value = (config.filter?.projectIds || []).join(', ');
     document.getElementById('cfgFetchStatuses').value = (config.filter?.fetchStatuses || []).join(', ');
     document.getElementById('cfgCompletedStatus').value = config.workflow?.completedTargetStatus || '待部署';
     document.getElementById('cfgPollInterval').value = config.pollIntervalMinutes ?? 10;
@@ -721,20 +988,29 @@
     document.getElementById('cfgMockMode').checked = !!config.mockMode;
     document.getElementById('cfgEnableWatcher').checked = config.workflow?.enableFileWatcher !== false;
     document.getElementById('cfgDownloadAssets').checked = config.workflow?.downloadAssets !== false;
+    // 触发表单切换
+    window.app.toggleAuthMode();
   }
 
   // 获取设置表单 Payload
   function getSettingsPayload() {
     const fetchStatusesRaw = document.getElementById('cfgFetchStatuses').value;
     const fetchStatuses = fetchStatusesRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    const authMode = document.getElementById('cfgAuthMode').value;
 
     return {
       api: {
         baseUrl: document.getElementById('cfgBaseUrl').value.trim(),
         clientId: document.getElementById('cfgClientId').value.trim(),
         clientSecret: document.getElementById('cfgClientSecret').value.trim(),
+        authMode,
+        username: document.getElementById('cfgUsername').value.trim(),
+        password: document.getElementById('cfgPassword').value.trim(),
+        teamDomain: document.getElementById('cfgTeamDomain').value.trim(),
       },
       filter: {
+        projectIds: document.getElementById('cfgProjectIds').value
+          .split(/[,，]/).map(s => s.trim()).filter(Boolean),
         fetchStatuses: fetchStatuses.length > 0 ? fetchStatuses : ['未开始', '待办', '进行中'],
       },
       workflow: {

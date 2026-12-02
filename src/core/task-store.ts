@@ -1,7 +1,21 @@
 import fs from 'fs';
 import path from 'path';
-import { DevHubConfig, LocalTask, PingCodeWorkItem, TaskWorkflowStatus } from './types.js';
+import {
+  DevHubConfig,
+  DownloadAssetOptions,
+  LocalTask,
+  LocalizedAttachment,
+  PingCodeAttachment,
+  PingCodeWorkItem,
+  TaskWorkflowStatus,
+} from './types.js';
 import { MarkdownEngine } from './markdown-engine.js';
+
+export interface TaskAssetClient {
+  downloadAsset: (url: string, targetPath: string, options?: DownloadAssetOptions) => Promise<boolean>;
+  getWorkItemAttachments?: (workItemId: string) => Promise<PingCodeAttachment[]>;
+  getWorkItemAttachmentsResult?: (workItemId: string) => Promise<{ attachments: PingCodeAttachment[]; ok: boolean }>;
+}
 
 export class TaskStore {
   private baseDir: string;
@@ -9,10 +23,16 @@ export class TaskStore {
   private dirs: Record<TaskWorkflowStatus, string>;
 
   private assetsDir: string;
+  private downloadAssets: boolean;
+  private maxAttachmentSizeMB: number;
+  private proxyBaseUrl: string;
 
   constructor(config: DevHubConfig, markdownEngine?: MarkdownEngine) {
     this.baseDir = path.resolve(process.cwd(), config.workflow.taskDir || './.tasks');
     this.markdownEngine = markdownEngine || new MarkdownEngine();
+    this.downloadAssets = config.workflow.downloadAssets !== false;
+    this.maxAttachmentSizeMB = config.workflow.maxAttachmentSizeMB ?? 20;
+    this.proxyBaseUrl = `http://localhost:${config.port || 3780}`;
     this.assetsDir = path.join(this.baseDir, 'assets');
     this.dirs = {
       pending: path.join(this.baseDir, 'pending'),
@@ -23,9 +43,18 @@ export class TaskStore {
     this.initDirs();
   }
 
-  public updateBaseDir(newDir: string) {
+  public updateBaseDir(newDir: string, downloadAssets?: boolean, port?: number, maxAttachmentSizeMB?: number) {
     this.baseDir = path.resolve(process.cwd(), newDir || './.tasks');
     this.assetsDir = path.join(this.baseDir, 'assets');
+    if (downloadAssets !== undefined) {
+      this.downloadAssets = downloadAssets;
+    }
+    if (port !== undefined) {
+      this.proxyBaseUrl = `http://localhost:${port}`;
+    }
+    if (maxAttachmentSizeMB !== undefined && maxAttachmentSizeMB > 0) {
+      this.maxAttachmentSizeMB = maxAttachmentSizeMB;
+    }
     this.dirs = {
       pending: path.join(this.baseDir, 'pending'),
       in_progress: path.join(this.baseDir, 'in_progress'),
@@ -95,11 +124,272 @@ export class TaskStore {
   }
 
   /**
-   * 将 PingCode 拉取到的任务批量同步入库（幂等保护 + 增量更新 + 富文本图片离线化）
+   * 归一化时间戳为毫秒
+   */
+  private normalizeRemoteUpdatedAt(updatedAt?: number | string): number {
+    if (!updatedAt) return 0;
+    if (typeof updatedAt === 'string') {
+      const parsed = new Date(updatedAt).getTime();
+      return isNaN(parsed) ? 0 : parsed;
+    }
+    if (typeof updatedAt === 'number') {
+      return updatedAt > 0 && updatedAt < 1e11 ? updatedAt * 1000 : updatedAt;
+    }
+    return 0;
+  }
+
+  /**
+   * 提取 URL 或附件 ID 中的路径特征及 24 位 Hex 标识，用于正文内嵌图片与独立附件去重
+   */
+  private extractAssetIdentityKeys(raw?: string): string[] {
+    if (!raw) return [];
+    const keys: string[] = [];
+    try {
+      const u = new URL(raw, 'http://localhost');
+      const cleanPath = u.pathname.replace(/\/+$/, '').toLowerCase();
+      if (cleanPath && cleanPath !== '/') {
+        keys.push(cleanPath);
+      }
+    } catch {
+      // 非 URL 直接作为 ID 匹配
+    }
+    const hexMatches = raw.match(/[a-f0-9]{24}/gi);
+    if (hexMatches) {
+      for (const hex of hexMatches) {
+        keys.push(hex.toLowerCase());
+      }
+    }
+    return keys;
+  }
+
+  /**
+   * 清洗独立附件文件名（防路径穿越、清除影响 Markdown 链接解析的括号等字符并保留扩展名）
+   */
+  private sanitizeAttachmentFilename(rawName: string, index: number): string {
+    const base = path.basename(rawName || `attachment_${index}`).trim();
+    const ext = path.extname(base).replace(/[\\/:*?"<>|\r\n\t\s()[\]#]/g, '');
+    const stemRaw = ext ? base.slice(0, base.length - path.extname(base).length) : base;
+    const safeStem = stemRaw
+      .replace(/\.\./g, '')
+      .replace(/[\\/:*?"<>|\r\n\t()[\]#]+/g, '_')
+      .replace(/\s+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 80) || `file_${index}`;
+    const safeExt = ext && ext.length <= 16 ? ext : '';
+    return `att_${index}_${safeStem}${safeExt}`;
+  }
+
+  /**
+   * 判断独立附件是否为图片类型
+   */
+  private isImageAttachment(att: PingCodeAttachment): boolean {
+    if (att.contentType && att.contentType.toLowerCase().startsWith('image/')) {
+      return true;
+    }
+    const extFromName = path.extname(att.name || '').toLowerCase();
+    if (/\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i.test(extFromName)) {
+      return true;
+    }
+    try {
+      const extFromUrl = path.extname(new URL(att.downloadUrl, 'http://localhost').pathname).toLowerCase();
+      return /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i.test(extFromUrl);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 检测存量 pending 任务是否存在尚未本地化的远程图片或缺失的本地资产文件（裂图自愈判定）
+   */
+  private inspectPendingAssetState(
+    filePath: string,
+    item: PingCodeWorkItem
+  ): { needsInlineHeal: boolean; hasAttachmentsSyncedMarker: boolean; existingContent: string } {
+    let existingContent = '';
+    try {
+      existingContent = fs.readFileSync(filePath, 'utf-8');
+    } catch {
+      return { needsInlineHeal: false, hasAttachmentsSyncedMarker: false, existingContent: '' };
+    }
+
+    const hasAttachmentsSyncedMarker = /^attachments_synced:\s*"?true"?/m.test(existingContent);
+    const bodyContent = existingContent.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, '');
+
+    const hasUnlocalizedMdImage = /!\[[^\]]*\]\((https?:\/\/[^)]*(?:pingcode\.com|\/files\/public\/)[^)]*)\)/i.test(bodyContent);
+    const hasUnlocalizedHtmlImg = /<img\b[^>]*\bsrc=["']https?:\/\/[^"']+["']/i.test(bodyContent);
+
+    let hasMissingLocalAsset = false;
+    const localAssetRegex = /\.\.\/assets\/[^)\s"'<>]+/g;
+    let match: RegExpExecArray | null;
+    while ((match = localAssetRegex.exec(bodyContent)) !== null) {
+      const resolvedLocal = path.resolve(path.dirname(filePath), match[0]);
+      if (!fs.existsSync(resolvedLocal)) {
+        hasMissingLocalAsset = true;
+        break;
+      }
+    }
+
+    const remoteImageUrls = this.markdownEngine.extractImageUrls(item.description);
+    const hasRemoteImagesWithoutLocalRef = remoteImageUrls.length > 0 && !/\.\.\/assets\//.test(bodyContent);
+
+    return {
+      needsInlineHeal:
+        hasUnlocalizedMdImage ||
+        hasUnlocalizedHtmlImg ||
+        hasMissingLocalAsset ||
+        hasRemoteImagesWithoutLocalRef,
+      hasAttachmentsSyncedMarker,
+      existingContent,
+    };
+  }
+
+  /**
+   * 仅补打 attachments_synced 标记而不触发任务更新时间或计数变动
+   */
+  private markAttachmentsSyncedSilently(filePath: string, existingContent: string) {
+    if (!existingContent || /^attachments_synced:/m.test(existingContent)) return;
+    const fmMatch = existingContent.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    if (!fmMatch) return;
+    const updatedContent = existingContent.replace(
+      /^---\r?\n([\s\S]*?)\r?\n---/,
+      `---\n${fmMatch[1]}\nattachments_synced: "true"\n---`
+    );
+    try {
+      fs.writeFileSync(filePath, updatedContent, 'utf-8');
+    } catch {
+      // 忽略静默标记失败
+    }
+  }
+
+  /**
+   * 协同本地化工作项的正文内嵌图片（方案一）与独立附件（方案二）
+   */
+  private async localizeWorkItemAssets(
+    item: PingCodeWorkItem,
+    cleanIdent: string,
+    client?: TaskAssetClient
+  ): Promise<{
+    urlMap: Map<string, string>;
+    localizedAttachments: LocalizedAttachment[];
+    attachmentsFetchOk: boolean;
+  }> {
+    const urlMap = new Map<string, string>();
+    const localizedAttachments: LocalizedAttachment[] = [];
+    let attachmentsFetchOk = false;
+
+    if (!this.downloadAssets || !client) {
+      return { urlMap, localizedAttachments, attachmentsFetchOk };
+    }
+
+    const taskAssetDir = path.join(this.assetsDir, cleanIdent);
+    const inlineIdentityKeys = new Set<string>();
+
+    // Step 1: 方案一 —— 下载富文本 description 内嵌图片（携带工作项 public_image_token）
+    if (item.description) {
+      const imageUrls = this.markdownEngine.extractImageUrls(item.description);
+      for (let i = 0; i < imageUrls.length; i++) {
+        const rawUrl = imageUrls[i];
+        this.extractAssetIdentityKeys(rawUrl).forEach(k => inlineIdentityKeys.add(k));
+
+        let ext = '.png';
+        try {
+          const parsedPath = new URL(rawUrl, 'http://localhost').pathname;
+          const guessedExt = path.extname(parsedPath);
+          if (guessedExt && /^\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(guessedExt)) {
+            ext = guessedExt.toLowerCase();
+          }
+        } catch {}
+
+        const localFilename = `img_${i + 1}${ext}`;
+        const targetFilePath = path.join(taskAssetDir, localFilename);
+        const relativeMdPath = `../assets/${cleanIdent}/${localFilename}`;
+
+        const success = await client.downloadAsset(rawUrl, targetFilePath, {
+          publicImageToken: item.public_image_token,
+        });
+        if (success) {
+          urlMap.set(rawUrl, relativeMdPath);
+        }
+      }
+    }
+
+    // Step 2: 方案二 —— 拉取并下载工作项独立附件（含 302 预签名安全跳转与去重）
+    let remoteAttachments: PingCodeAttachment[] = [];
+    if (Array.isArray(item.attachments) && item.attachments.length > 0) {
+      remoteAttachments = item.attachments;
+      attachmentsFetchOk = true;
+    } else if (client.getWorkItemAttachmentsResult) {
+      const attRes = await client.getWorkItemAttachmentsResult(item.id);
+      remoteAttachments = attRes.attachments;
+      attachmentsFetchOk = attRes.ok;
+    } else if (client.getWorkItemAttachments) {
+      try {
+        remoteAttachments = await client.getWorkItemAttachments(item.id);
+        attachmentsFetchOk = true;
+      } catch {
+        remoteAttachments = [];
+        attachmentsFetchOk = false;
+      }
+    }
+
+    if (remoteAttachments.length > 0) {
+      const maxBytes = this.maxAttachmentSizeMB * 1024 * 1024;
+      let attSeq = 0;
+
+      for (const att of remoteAttachments) {
+        if (!att.downloadUrl) continue;
+
+        // 去重：若该附件的 fileId 或路径已作为正文内嵌图片展示，则不在底部附件区重复渲染
+        const attKeys = [
+          ...this.extractAssetIdentityKeys(att.downloadUrl),
+          ...this.extractAssetIdentityKeys(att.id),
+        ];
+        if (attKeys.some(k => inlineIdentityKeys.has(k))) {
+          continue;
+        }
+
+        attSeq++;
+        const isImg = this.isImageAttachment(att);
+        if (typeof att.size === 'number' && att.size > maxBytes && !isImg) {
+          localizedAttachments.push({
+            name: att.name,
+            relativePath: '',
+            isImage: false,
+            size: att.size,
+            skippedReason: `超过 ${this.maxAttachmentSizeMB} MB 下载上限，请在 PingCode 网页端查看`,
+          });
+          continue;
+        }
+
+        const safeFileName = this.sanitizeAttachmentFilename(att.name, attSeq);
+        const targetFilePath = path.join(taskAssetDir, safeFileName);
+        const relativeMdPath = `../assets/${cleanIdent}/${safeFileName}`;
+
+        const ok = await client.downloadAsset(att.downloadUrl, targetFilePath, {
+          publicImageToken: item.public_image_token,
+          expectedContentType: att.contentType,
+        });
+        if (ok) {
+          localizedAttachments.push({
+            name: att.name,
+            relativePath: relativeMdPath,
+            isImage: isImg,
+            size: att.size,
+          });
+        }
+      }
+    }
+
+    return { urlMap, localizedAttachments, attachmentsFetchOk };
+  }
+
+  /**
+   * 将 PingCode 拉取到的任务批量同步入库（幂等保护 + 增量更新 + 富文本图片与附件离线化）
    */
   public async saveIncomingWorkItems(
     items: PingCodeWorkItem[],
-    client?: { downloadAsset: (url: string, targetPath: string) => Promise<boolean> }
+    client?: TaskAssetClient
   ): Promise<{ created: number; skipped: number; updated: number }> {
     let created = 0;
     let skipped = 0;
@@ -115,61 +405,68 @@ export class TaskStore {
       const idKey = item.id.toLowerCase();
       const identKey = item.identifier.toLowerCase();
       const cleanIdent = item.identifier.replace(/\.\./g, '').replace(/[\\/:*?"<>|]/g, '_').trim();
-
-      // 图片附件离线本地化处理
-      const urlMap = new Map<string, string>();
-      if (item.description && client) {
-        const imageUrls = this.markdownEngine.extractImageUrls(item.description);
-        if (imageUrls.length > 0) {
-          const taskAssetDir = path.join(this.assetsDir, cleanIdent);
-          for (let i = 0; i < imageUrls.length; i++) {
-            const rawUrl = imageUrls[i];
-            let ext = '.png';
-            try {
-              const parsedPath = new URL(rawUrl, 'http://localhost').pathname;
-              const guessedExt = path.extname(parsedPath);
-              if (guessedExt && /^\.(png|jpe?g|gif|webp|svg)$/i.test(guessedExt)) {
-                ext = guessedExt.toLowerCase();
-              }
-            } catch {}
-
-            const localFilename = `img_${i + 1}${ext}`;
-            const targetFilePath = path.join(taskAssetDir, localFilename);
-            const relativeMdPath = `../assets/${cleanIdent}/${localFilename}`;
-
-            const success = await client.downloadAsset(rawUrl, targetFilePath);
-            if (success) {
-              urlMap.set(rawUrl, relativeMdPath);
-            }
-          }
-        }
-      }
-
       const existing = existingMap.get(idKey) || existingMap.get(identKey);
 
+      // 如果本地已经在进行中、已完成或已归档，绝不覆写开发者本地改动，也不做多余附件下载
+      if (existing && existing.status !== 'pending') {
+        skipped++;
+        continue;
+      }
+
       if (existing) {
-        // 如果本地已经在进行中、已完成或已归档，绝不覆写开发者本地改动
-        if (existing.status !== 'pending') {
+        const remoteUpdated = this.normalizeRemoteUpdatedAt(item.updated_at);
+        const isRemoteNewer = remoteUpdated > existing.updatedAt;
+        const healCheck = this.inspectPendingAssetState(existing.filePath, item);
+        const canProbeAttachments = !!(
+          this.downloadAssets &&
+          client &&
+          (client.getWorkItemAttachmentsResult || client.getWorkItemAttachments || (item.attachments && item.attachments.length > 0))
+        );
+        const needsLegacyAttachmentProbe = canProbeAttachments && !healCheck.hasAttachmentsSyncedMarker;
+
+        if (!isRemoteNewer && !(this.downloadAssets && healCheck.needsInlineHeal) && !needsLegacyAttachmentProbe) {
           skipped++;
           continue;
         }
-        // 如果本地仍是 pending 状态，且外部更新时间更新，更新元数据与内容
-        const remoteUpdated = item.updated_at
-          ? (typeof item.updated_at === 'string' ? new Date(item.updated_at).getTime() : item.updated_at)
-          : 0;
 
-        if (remoteUpdated > existing.updatedAt) {
-          const mdContent = this.markdownEngine.generateTaskMarkdown(item, 'pending', urlMap);
-          fs.writeFileSync(existing.filePath, mdContent, 'utf-8');
-          updated++;
-        } else {
+        const { urlMap, localizedAttachments, attachmentsFetchOk } = await this.localizeWorkItemAssets(item, cleanIdent, client);
+
+        // 若仅为存量附件探测，且既无正文需要自愈、远端也未更新、实际也没有附件，则静默补标并计入 skipped
+        if (!isRemoteNewer && !healCheck.needsInlineHeal && localizedAttachments.length === 0) {
+          if (attachmentsFetchOk) {
+            this.markAttachmentsSyncedSilently(existing.filePath, healCheck.existingContent);
+          }
           skipped++;
+          continue;
         }
+
+        // 若仅为裂图自愈，但没有下载成功任何新资源，避免无意义覆写文件
+        if (!isRemoteNewer && healCheck.needsInlineHeal && urlMap.size === 0 && localizedAttachments.length === 0) {
+          skipped++;
+          continue;
+        }
+
+        const mdContent = this.markdownEngine.generateTaskMarkdown(
+          item,
+          'pending',
+          urlMap,
+          localizedAttachments,
+          { attachmentsSynced: attachmentsFetchOk }
+        );
+        fs.writeFileSync(existing.filePath, mdContent, 'utf-8');
+        updated++;
       } else {
         // 全新任务，写入 pending 目录
+        const { urlMap, localizedAttachments, attachmentsFetchOk } = await this.localizeWorkItemAssets(item, cleanIdent, client);
         const fileName = this.getFileName(item.identifier, item.title);
         const targetPath = path.join(this.dirs.pending, fileName);
-        const mdContent = this.markdownEngine.generateTaskMarkdown(item, 'pending', urlMap);
+        const mdContent = this.markdownEngine.generateTaskMarkdown(
+          item,
+          'pending',
+          urlMap,
+          localizedAttachments,
+          { attachmentsSynced: attachmentsFetchOk }
+        );
         fs.writeFileSync(targetPath, mdContent, 'utf-8');
         created++;
       }
